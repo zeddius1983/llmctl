@@ -69,7 +69,8 @@ completions to the event loop.
     `Interrupted` and recomputes progress from cached blob sizes. Catalogue
     cleanup preserves those records. The left jobs column stacks Sessions over Downloads
     with a 70/30 split; both panes map into one continuous selection index and
-    share the right-hand Detail pane.
+    share the right-hand Monitor pane. A download's Monitor charts its speed,
+    sampled per second by `downloads::TransferRate`.
 - **`runtime/`** — `RuntimeBackend` capabilities and stable `RuntimeId` keys.
   `llama_cpp.rs` and `flm.rs` own discovery, schemas, templates, model enumeration,
   downloads, launch commands, and readiness/identity conventions.

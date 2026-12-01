@@ -1,13 +1,14 @@
 //! Transfer lifecycle and worker events, independent of navigation/rendering.
 use crate::discovery;
 use crate::runtime::{ModelTransfer, RuntimeId};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{
     Arc,
     mpsc::{self, Receiver, Sender},
 };
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum ModelDownloadStatus {
@@ -37,9 +38,33 @@ pub struct ModelDownload {
     pub status: ModelDownloadStatus,
     pub(super) source: DownloadSource,
     pub(super) cancelled: Arc<AtomicBool>,
+    /// Transfer speed while it is downloading, for the Monitor's chart.
+    pub rate: TransferRate,
 }
 
 impl ModelDownload {
+    /// A Hub download in `status`, for rendering tests outside this module.
+    #[cfg(test)]
+    pub fn fixture(
+        model: &str,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        status: ModelDownloadStatus,
+    ) -> Self {
+        let remote = serde_json::from_value(serde_json::json!({"repo": "org/repo"})).unwrap();
+        Self {
+            id: 1,
+            model_id: model.into(),
+            model: model.into(),
+            downloaded_bytes,
+            total_bytes,
+            status,
+            source: DownloadSource::Hub(Box::new(remote)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            rate: TransferRate::default(),
+        }
+    }
+
     pub fn percent(&self) -> u8 {
         transfer_percent(self.downloaded_bytes, self.total_bytes)
     }
@@ -57,6 +82,92 @@ impl ModelDownload {
                 .collect(),
             DownloadSource::Backend(transfer) => transfer.targets.clone(),
         }
+    }
+}
+
+/// How long one speed sample spans. Progress reports arrive whenever the
+/// worker has read a chunk, so the speed is measured over fixed windows rather
+/// than between reports: a stalled transfer then reads as zero instead of
+/// keeping its last figure.
+const RATE_WINDOW: Duration = Duration::from_secs(1);
+/// Samples kept: enough history to fill the widest Monitor pane.
+const RATE_HISTORY: usize = 240;
+/// Samples the current speed is averaged over, so one slow chunk does not
+/// make the figure flicker.
+const RATE_SMOOTHING: usize = 3;
+/// Samples the time-remaining estimate is averaged over: longer than the
+/// displayed speed, so the estimate does not jump with every stall.
+const ETA_SMOOTHING: usize = 10;
+
+/// A download's speed history in bytes per second, one sample per
+/// [`RATE_WINDOW`] of time spent downloading.
+#[derive(Debug, Default)]
+pub struct TransferRate {
+    /// When the current window opened and the byte count at that moment;
+    /// `None` while the transfer is not running.
+    mark: Option<(Instant, u64)>,
+    history: VecDeque<f64>,
+    /// Bytes moved and time spent downloading, for the overall average.
+    moved: u64,
+    active: Duration,
+}
+
+impl TransferRate {
+    /// Record `bytes` downloaded so far at `now`, closing the current window
+    /// once it has lasted [`RATE_WINDOW`].
+    pub(crate) fn sample(&mut self, bytes: u64, now: Instant) {
+        let Some((opened, from)) = self.mark else {
+            self.mark = Some((now, bytes));
+            return;
+        };
+        let elapsed = now.saturating_duration_since(opened);
+        if elapsed < RATE_WINDOW {
+            return;
+        }
+        // A restarted file can report fewer bytes than before; that is no
+        // negative speed, just nothing moved.
+        let moved = bytes.saturating_sub(from);
+        if self.history.len() == RATE_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(moved as f64 / elapsed.as_secs_f64());
+        self.moved += moved;
+        self.active += elapsed;
+        self.mark = Some((now, bytes));
+    }
+
+    /// Stop measuring: the transfer ended or was paused, and the time until it
+    /// resumes is not time spent downloading.
+    pub(super) fn pause(&mut self) {
+        self.mark = None;
+    }
+
+    /// Oldest first.
+    pub fn history(&self) -> impl ExactSizeIterator<Item = f64> + '_ {
+        self.history.iter().copied()
+    }
+
+    /// The recent speed, or `None` before the first window has closed.
+    pub fn current(&self) -> Option<f64> {
+        self.recent(RATE_SMOOTHING)
+    }
+
+    /// Bytes per second over all the time spent downloading.
+    pub fn average(&self) -> Option<f64> {
+        let secs = self.active.as_secs_f64();
+        (secs > 0.0).then(|| self.moved as f64 / secs)
+    }
+
+    /// Time left for `remaining` bytes at the recent pace; `None` while that
+    /// pace is unknown or zero.
+    pub fn eta(&self, remaining: u64) -> Option<Duration> {
+        let rate = self.recent(ETA_SMOOTHING).filter(|rate| *rate > 0.0)?;
+        Some(Duration::from_secs_f64(remaining as f64 / rate))
+    }
+
+    fn recent(&self, samples: usize) -> Option<f64> {
+        let take = samples.min(self.history.len());
+        (take > 0).then(|| self.history.iter().rev().take(take).sum::<f64>() / take as f64)
     }
 }
 
@@ -98,6 +209,7 @@ pub(super) fn restore_model_downloads(models_dir: &std::path::Path) -> (Vec<Mode
             status,
             source: DownloadSource::Hub(Box::new(record.remote)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            rate: TransferRate::default(),
         });
         next_id = next_id.wrapping_add(1).max(1);
     }
@@ -259,10 +371,24 @@ impl DownloadManager {
                 }
             }
         }
+        self.sample_rates(Instant::now());
         DownloadChanges {
             online: refresh_models,
             runtimes: refresh_runtimes,
             records: completed_records,
+        }
+    }
+}
+
+impl DownloadManager {
+    /// Feed every job's byte count to its speed history; only a running
+    /// transfer is measured.
+    fn sample_rates(&mut self, now: Instant) {
+        for job in &mut self.jobs {
+            match job.status {
+                ModelDownloadStatus::Downloading => job.rate.sample(job.downloaded_bytes, now),
+                _ => job.rate.pause(),
+            }
         }
     }
 }
@@ -287,6 +413,7 @@ mod tests {
                 status: ModelDownloadStatus::Downloading,
                 source: DownloadSource::Hub(Box::new(remote)),
                 cancelled: Arc::new(AtomicBool::new(false)),
+                rate: TransferRate::default(),
             }],
             tx,
             rx,
@@ -316,5 +443,49 @@ mod tests {
         assert_eq!(manager.jobs[0].downloaded_bytes, 50);
         assert!(matches!(manager.jobs[0].status, ModelDownloadStatus::Cancelled));
         assert!(changes.runtimes.is_empty() && changes.records.is_empty() && !changes.online);
+    }
+
+    #[test]
+    fn speed_is_measured_over_whole_windows_and_reads_zero_when_stalled() {
+        let start = Instant::now();
+        let at = |secs: f64| start + Duration::from_secs_f64(secs);
+        let mut rate = TransferRate::default();
+        rate.sample(1_000, at(0.0));
+        rate.sample(1_500, at(0.5));
+        assert_eq!(rate.current(), None, "no window has closed yet");
+        rate.sample(3_000, at(1.0));
+        assert_eq!(rate.history().collect::<Vec<_>>(), [2_000.0]);
+        // Nothing arrived for a second: a stall, not the last figure again.
+        rate.sample(3_000, at(2.0));
+        assert_eq!(rate.history().last(), Some(0.0));
+        assert_eq!(rate.average(), Some(1_000.0));
+        assert_eq!(rate.current(), Some(1_000.0));
+    }
+
+    #[test]
+    fn a_pause_is_not_counted_as_time_spent_downloading() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut rate = TransferRate::default();
+        rate.sample(0, at(0));
+        rate.sample(4_000, at(1));
+        rate.pause();
+        // Resumed a minute later; the first sample only opens a window.
+        rate.sample(4_000, at(61));
+        rate.sample(8_000, at(62));
+        assert_eq!(rate.history().collect::<Vec<_>>(), [4_000.0, 4_000.0]);
+        assert_eq!(rate.average(), Some(4_000.0));
+        assert_eq!(rate.eta(8_000), Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn the_history_is_bounded_and_eta_needs_a_moving_transfer() {
+        let start = Instant::now();
+        let mut rate = TransferRate::default();
+        for second in 0..=(RATE_HISTORY as u64 + 10) {
+            rate.sample(0, start + Duration::from_secs(second));
+        }
+        assert_eq!(rate.history().len(), RATE_HISTORY);
+        assert_eq!(rate.eta(1_000), None, "a stalled transfer has no estimate");
     }
 }
