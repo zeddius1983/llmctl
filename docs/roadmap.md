@@ -85,6 +85,15 @@ process-wide SIGCHLD policy. It also fixes interrupted Hugging Face retries,
 FastFlowLM default-profile launches, catalog/profile recovery, and Session
 Manager alignment. See [release notes](release-notes-v0.5.1.md).
 
+**v0.5.2 — the Session Monitor, CPU-only llama.cpp, and download charts** —
+replaces the Session Manager's Detail pane with a Monitor (live status,
+decode/prefill tiles with history, context fill) read from the server's own log
+(ADR-021), gives downloads the same treatment with a speed chart and time left,
+adds a `CPU` device that launches llama.cpp with `--device none`, scrolls the
+pane under the mouse pointer, commits FastFlowLM model updates atomically, and
+fixes `llama-cli` chat on current llama.cpp. See
+[release notes](release-notes-v0.5.2.md).
+
 Branching: each remaining phase is built on its own `feature/<task>` branch.
 When a batch is ready to ship, the feature branches merge into a release umbrella
 (e.g. **`feature/v0.1.0`**), which then merges to `main` and is tagged. (Early
@@ -319,14 +328,21 @@ on its own branch before the consolidated merge.
 7. Explicit child ownership instead of global SIGCHLD policy — implemented on `feature/child-ownership`.
 8. Command/option API cleanup, Clippy, and documentation — implemented on `feature/rust-api-cleanup`.
 
-### CPU device for llama.cpp — `feature/cpu-device`
+### v0.5.2 — the Session Monitor, CPU-only llama.cpp, and download charts
+
+Merged to `main` through PRs #39, #41, #42, #43 and #44: the session Monitor
+and mouse-wheel scrolling (ADR-021, see *Session Monitor* below), atomic
+FastFlowLM model updates (ADR-013 amendment), the `llama-cli` chat fix, and the
+two entries below.
+
+#### CPU device for llama.cpp — `feature/cpu-device`
 
 The device picker and `[`/`]` cycling offer `CPU` after the discovered
 accelerators; it launches `llama-server --device none`, so the whole model runs
 on the CPU without also having to zero `gpu-layers`. The Session Manager reports
 it as `CPU`.
 
-### Download Monitor — `feature/download-monitor`
+#### Download Monitor — `feature/download-monitor`
 
 A selected download's pane matches the session Monitor: a status header
 (`⇩ Downloading 46% · repo/file · 3m 12s left`), a full-width Speed tile with a
@@ -374,8 +390,8 @@ the sixth. Hardware is left to nvtop and btop.
 - [ ] More views, switched inside the pane: Requests (a table of the parsed
       samples), Connect (client settings for OpenCode, Claude Code, …), Engine
       (the command line and `/props`)
-- [ ] A download in that column still shows its facts. Decide whether it
-      deserves a transfer-rate sparkline
+- [x] A download gets a Monitor of its own: status header, a speed tile with
+      a per-second history, and a progress bar (v0.5.2)
 
 Ideas for the Monitor's lower half, each for its own branch. Checked against
 real llama.cpp logs (build 620d222, 2026-10-26). The server logs at

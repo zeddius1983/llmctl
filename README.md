@@ -8,7 +8,7 @@ The goal: **never hand-type a complex inference-server command again.** Browse
 your models, tune launch options with live validation, start detached servers,
 and watch them from a built-in session manager.
 
-> **Status:** v0.5.1. Two runtimes ship on **Linux**: **llama.cpp + GGUF**
+> **Status:** v0.5.2. Two runtimes ship on **Linux**: **llama.cpp + GGUF**
 > (CPU/GPU) and **FastFlowLM** (`flm`, AMD XDNA2 NPU). Others (vLLM, Ollama, …)
 > are future work behind the `RuntimeBackend` trait.
 
@@ -66,10 +66,9 @@ and watch them from a built-in session manager.
   automatic port-conflict resolution. Sessions are rediscovered across restarts.
 - **Session manager** (`t`) — sessions grouped under the runtime serving them,
   in aligned columns of live status (Downloading /
-  Starting / Running / Crashed), model, profile, port, size, compute backend
-  (ROCm / Vulkan / CUDA / NPU), throughput (`tg` and `pp` in tokens per second,
-  as the server last reported them), and uptime. Plus PID and `/proc`-sampled
-  CPU & memory;
+  Starting / Running / Crashed), model, profile, port, PID, size, compute
+  backend (ROCm / Vulkan / CUDA / NPU / CPU), throughput (`tg` and `pp` in
+  tokens per second, live while a request runs), and uptime;
   a `/health` probe promotes Downloading → Starting → Running. Stop (`x`),
   kill (`K`), restart (`R`), copy endpoint (`c`), and tail the log — `l` beside
   the list, `L` full screen.
