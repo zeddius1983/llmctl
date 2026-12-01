@@ -319,6 +319,13 @@ on its own branch before the consolidated merge.
 7. Explicit child ownership instead of global SIGCHLD policy — implemented on `feature/child-ownership`.
 8. Command/option API cleanup, Clippy, and documentation — implemented on `feature/rust-api-cleanup`.
 
+### CPU device for llama.cpp — `feature/cpu-device`
+
+The device picker and `[`/`]` cycling offer `CPU` after the discovered
+accelerators; it launches `llama-server --device none`, so the whole model runs
+on the CPU without also having to zero `gpu-layers`. The Session Manager reports
+it as `CPU`.
+
 ## Next (post-v0.3.1)
 
 ### Online Hugging Face follow-ups

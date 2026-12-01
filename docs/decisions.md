@@ -938,6 +938,13 @@ device the runtime discovered, which is the one llama.cpp itself would pick.
 whatever `--device` names, and a CPU-only profile that reported `ROCm` would be
 reporting the accelerator it deliberately declined to use.
 
+Running on the CPU is also a device choice in its own right: llama.cpp's
+`--list-devices` lists only accelerators, so the llama.cpp backend appends a
+synthetic `CPU` entry after them (last, so `default` still resolves to the
+accelerator llama.cpp picks first). Profiles store `CPU`, the schema's
+`cli_value` emits it as `--device none` (llama.cpp's "don't offload"), and
+`gpu-layers` can stay at 999: with no device there is nowhere to offload to.
+
 A restart keeps the session's slot but not its figures. The replacement is a new
 process writing a new log from byte zero, so the rates and the `LogTail` offset
 are reset with the pid — carrying either across would show the old process's
