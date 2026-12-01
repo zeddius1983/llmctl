@@ -215,7 +215,7 @@ those of a busy one.
 
 Each runtime exposes its own curated option set, edited with live validation and
 auto-saved per model. llama.cpp covers context size, GPU layers, device
-selection, sampling, threads and batching, flash attention, KV cache types,
+selection (including CPU-only), sampling, threads and batching, flash attention, KV cache types,
 multi-GPU placement, server slots, speculative decoding, and host/port —
 including `mtp-*`, `dflash-*`, and `mmproj-*` companions found beside a model,
 which are wired to the right flag on their own. An NPU has none of those, so

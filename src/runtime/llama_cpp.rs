@@ -109,7 +109,8 @@ pub static SPECS: &[OptionSpec] = &[
         default: "default",
         step: 0.0,
         description: "Device to use for offloading, selected from llama-server --list-devices \
-                      ('default' lets llama.cpp choose).",
+                      ('default' lets llama.cpp choose; 'CPU' offloads nothing and runs \
+                      the model on the CPU).",
     },
     OptionSpec {
         key: "split-mode",
@@ -382,9 +383,16 @@ fn is_flag(key: &str) -> bool {
 fn cli_value(key: &str, value: &str) -> String {
     match key {
         "reasoning-effort" => format!(r#"{{"reasoning_effort":"{value}"}}"#),
+        // llama.cpp spells "no accelerator" as `--device none`.
+        "device" if value.eq_ignore_ascii_case(CPU_DEVICE) => "none".into(),
         _ => value.to_string(),
     }
 }
+
+/// The device entry that keeps the whole model on the CPU. `--list-devices`
+/// only reports accelerators, so llmctl appends this one itself; it is emitted
+/// as `--device none` (see [`cli_value`]).
+pub const CPU_DEVICE: &str = "CPU";
 
 /// llama.cpp's option vocabulary bound to its CLI dialect.
 pub static SCHEMA: OptionSchema = OptionSchema { specs: SPECS, omit_token, is_flag, cli_value };
@@ -440,7 +448,10 @@ impl LlamaCppBackend {
         let binary_path = super::resolve_binary(&cfg.binary);
         let bench_path = binary_path.as_deref().and_then(resolve_bench);
         let version = binary_path.as_deref().and_then(query_version);
-        let devices = binary_path.as_deref().map(query_devices).unwrap_or_default();
+        let mut devices = binary_path.as_deref().map(query_devices).unwrap_or_default();
+        // Last, so `device = default` still reports the accelerator llama.cpp
+        // picks first, and `CPU` only when it found none.
+        devices.push(CPU_DEVICE.into());
 
         if let Some(path) = &binary_path {
             if let Err(err) = cache_help(path, cache_dir) {
@@ -1867,6 +1878,9 @@ mod tests {
         // The emitted argv token is the chat-template kwargs JSON, not the raw value.
         assert_eq!(SCHEMA.cli_value("reasoning-effort", "high"), r#"{"reasoning_effort":"high"}"#);
         assert_eq!(SCHEMA.cli_value("temperature", "0.7"), "0.7"); // everything else passes through
+        // The CPU device is llama.cpp's `--device none`; real devices pass through.
+        assert_eq!(SCHEMA.cli_value("device", CPU_DEVICE), "none");
+        assert_eq!(SCHEMA.cli_value("device", "ROCm0"), "ROCm0");
     }
 
     #[test]
@@ -1911,6 +1925,10 @@ mod tests {
 
         let cpu = vec![option("device", "ROCm0"), option("gpu-layers", "0")];
         assert_eq!(backend.device_label(&cpu).as_deref(), Some("CPU"));
+
+        // Choosing the CPU device outright, whatever gpu-layers says.
+        let chosen = vec![option("device", CPU_DEVICE), option("gpu-layers", "999")];
+        assert_eq!(backend.device_label(&chosen).as_deref(), Some("CPU"));
 
         // Any offload at all, and the named device is the one to report.
         let gpu = vec![option("device", "ROCm0"), option("gpu-layers", "999")];
