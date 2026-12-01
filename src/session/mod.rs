@@ -1146,11 +1146,11 @@ mod tests {
             projector_path: None,
         }
         .build(&[opt("host", "127.0.0.1"), opt("port", "18900")]);
-        let req = LaunchRequest {
+        let request = || LaunchRequest {
             runtime: "llama.cpp".into(),
             model: "fake.gguf".into(),
             model_path: "/models/fake.gguf".into(),
-            command,
+            command: command.clone(),
             health_path: "/health".into(),
             download: None,
             profile: "Default".into(),
@@ -1161,7 +1161,28 @@ mod tests {
         };
 
         let mut mgr = SessionManager::new(sess_dir.clone(), log_dir.clone());
-        let idx = mgr.launch(req).expect("launch");
+        // Another test thread spawning a process while the script above was
+        // still open for writing hands that child the write descriptor until
+        // it execs, and Linux refuses to exec a file open for writing
+        // (ETXTBSY). The window is brief; a failed spawn records nothing.
+        let mut attempts = 0;
+        let idx = loop {
+            match mgr.launch(request()) {
+                Ok(idx) => break idx,
+                Err(error)
+                    if attempts < 20
+                        && error.chain().any(|cause| {
+                            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                                io.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            })
+                        }) =>
+                {
+                    attempts += 1;
+                    sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("launch: {error:?}"),
+            }
+        };
         let pid = mgr.sessions[idx].record.pid;
         let port = mgr.sessions[idx].record.port;
 
