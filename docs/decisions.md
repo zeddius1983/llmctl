@@ -1210,3 +1210,74 @@ why it failed.
 log are the natural next addition. The other views Strata offers (Requests,
 Connect, Engine, …) are on the roadmap. Whether a model fits the GPU is a
 question for launch time, not for a live bar.
+
+## ADR-022: Debug sessions record requests through a relay on the public port
+
+**Status:** Accepted (2026-12-01).
+
+**Context:** Debugging an agent or a chat client against a local model means
+seeing what it actually sent — the system prompt, the history, the tools — and
+what the model did with it, reasoning included. Neither runtime says. Checked
+against llama.cpp b12359:
+
+- `-v` logs every streamed chunk and the parsed final message (reasoning and
+  answer), but not the request's messages, and wrote ~2,700 lines (940 KB) for
+  one 119-token reply. Parsing that is not viable, and it slows the server.
+- `--log-prompts-dir` writes the templated prompt only — no answer, no
+  reasoning, and the messages already flattened into chat-template tokens.
+- `/slots` carries token counts, no text.
+
+So the wire is the only place a conversation can be read whole, and that works
+the same for FastFlowLM.
+
+**Decision:** A per-profile `debug` option (`off` by default, both runtimes) puts
+a recording relay in front of the server.
+
+- *The option is llmctl's own.* `OptionSpec.cli` is empty, which
+  `Command::append_options` skips, so it never reaches a command line. It is
+  one shared `runtime::DEBUG_OPTION` in both runtimes' tables.
+- *The relay is a process, not a thread.* Sessions outlive the TUI (ADR-005),
+  so recording has to as well. The relay is the llmctl binary itself,
+  `llmctl relay --host H --port P --upstream U --transcript F --watch PID`,
+  spawned detached by the same supervisor. It exits when the watched server
+  process is gone; llmctl also stops it on stop, kill, restart, a crash seen by
+  refresh, and when rediscovery prunes a dead record.
+- *Identity stays with the server.* The relay and the server are two sessions
+  of one record: `SessionRecord.relay` (`pid`, `upstream_port`, `transcript`)
+  is added beside the server's own fields, which keep meaning what they always
+  did. `port` stays the public port (endpoint, list column, health probe — which
+  therefore checks the whole path), and `server_port()` gives the private one
+  for `/proc` re-acquisition. Wrapping the server in the relay was rejected:
+  with the distrobox `llama-server` wrapper, killing the launcher leaves the
+  in-container server running, and llmctl already knows how to find and signal
+  that process directly. A relay is recognized by its transcript path on its
+  command line, so a recycled pid is never signalled.
+- *Ports.* The server gets `--host 127.0.0.1 --port <kernel-chosen>`; the relay
+  binds the profile's host and the port `resolve_port` picked, as a server would.
+- *Forwarding.* Plain std threads and HTTP/1.1, no new dependencies. Each
+  request goes upstream on its own connection with `Connection: close`, so the
+  end of the server's bytes is the end of its reply and the relay never frames a
+  response. Bytes are written to the client as they arrive (streaming is not
+  delayed) and decoded from a copy: chunked encoding, then SSE `data:` lines.
+  A client `Expect: 100-continue` is answered by the relay. An unreachable
+  server is a 502, which the health probe reads as still loading.
+- *What is recorded.* POSTs to `…/chat/completions`, `…/completions`,
+  `/completion`, `…/messages` and `…/responses`; everything else passes through
+  unrecorded. The transcript is JSONL: a `request` event (body as JSON, with
+  long whitespace-free strings — data URLs, base64 — elided to their size), a
+  `delta` event at most every 200 ms while a reply streams, and a `reply` event
+  with the whole reply, status, time and error. `Assembler` recognizes each API
+  dialect by its fields rather than by the endpoint. Over 32 MB the file is
+  rotated to `.1`; the Debug pane reads the newest 8 MB and keeps 100 requests.
+  Restarts append to the same transcript; removing the session deletes it.
+- *The view.* `l` cycles Monitor → Log → Debug for a recording session. One
+  request at a time as turns (settings line, system/user/assistant/tool,
+  thinking dimmed, answer, tool calls, finish reason), following the newest and
+  its streaming tail until `[`/`]` picks another. `L` opens it full screen.
+
+**Consequences:** One extra process and one loopback hop per debug session; the
+hop costs far less than a token. The session command `y` yanks is the server's,
+on its private port. Every recorded conversation is on disk in clear text,
+which is why the option is off by default and the file goes with the session.
+Follow-ups: tool-call arguments stream only at the end of a reply, and there is
+no search across requests or "copy as curl" yet.

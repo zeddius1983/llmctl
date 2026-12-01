@@ -562,6 +562,7 @@ mod tests {
                 log_file: "/dev/null".into(),
                 download: None,
                 started_unix: 0,
+                relay: None,
             },
             SessionStatus::Running,
             Default::default(),

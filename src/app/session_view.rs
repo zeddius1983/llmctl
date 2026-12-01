@@ -17,6 +17,12 @@ pub struct SessionViewState {
     /// wheel can be routed to whichever the pointer is over.
     pub list_area: Option<Rect>,
     pub detail_area: Option<Rect>,
+    /// The recorded request the Debug view shows, by id; `None` follows the
+    /// newest.
+    pub debug_pick: Option<String>,
+    /// Rows the Debug view is scrolled up from the end of its request; 0
+    /// follows a reply as it streams.
+    pub debug_back: usize,
 }
 
 impl Default for SessionViewState {
@@ -31,6 +37,8 @@ impl Default for SessionViewState {
             pane_log_back: 0,
             list_area: None,
             detail_area: None,
+            debug_pick: None,
+            debug_back: 0,
         }
     }
 }

@@ -349,6 +349,14 @@ A selected download's pane matches the session Monitor: a status header
 per-second history and average, and a `Downloaded` bar. Hub transfers report
 progress at least every 250 ms so slow links chart smoothly. See ADR-021.
 
+### Unreleased — Debug pane — `feature/debug-pane`
+
+An opt-in per-profile `debug` option records every generation request a
+session serves through a detached `llmctl relay` on the public port (ADR-022).
+The Session Manager's pane gains a Debug view (`l` cycles Monitor → Log →
+Debug): each request as a conversation, reasoning dimmed, the answer and tool
+calls, streaming live; `[`/`]` step through requests, `L` full screen.
+
 ## Next (post-v0.3.1)
 
 ### Online Hugging Face follow-ups
@@ -392,6 +400,10 @@ the sixth. Hardware is left to nvtop and btop.
       (the command line and `/props`)
 - [x] A download gets a Monitor of its own: status header, a speed tile with
       a per-second history, and a progress bar (v0.5.2)
+- [x] Debug view: recorded requests as conversations, via an opt-in relay
+      (ADR-022)
+- [ ] Debug follow-ups: live tool-call arguments, search across recorded
+      requests, copy a request as `curl`, a requests list beside the view
 
 Ideas for the Monitor's lower half, each for its own branch. Checked against
 real llama.cpp logs (build 620d222, 2026-10-26). The server logs at

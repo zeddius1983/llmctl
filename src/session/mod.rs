@@ -7,6 +7,7 @@
 
 pub mod command;
 pub mod context;
+pub mod debug;
 pub mod health;
 pub mod logtail;
 pub mod proc;
@@ -24,7 +25,7 @@ use anyhow::{Result, anyhow};
 use command::Command;
 use health::Health;
 use logtail::LogTail;
-use record::{DownloadRecord, SessionRecord};
+use record::{DownloadRecord, RelayRecord, SessionRecord};
 use supervisor::{DetachedSupervisor, LaunchSpec, SessionSupervisor};
 use throughput::Throughput;
 
@@ -122,11 +123,14 @@ pub struct Session {
     recent: VecDeque<String>,
     /// Set while a restart is waiting out the old process; see [`PendingRestart`].
     restart_pending: Option<PendingRestart>,
+    /// The requests a debug session recorded; `None` for one without a relay.
+    pub debug: Option<debug::DebugLog>,
 }
 
 impl Session {
     fn new(record: SessionRecord, status: SessionStatus) -> Self {
         let download_percent = download_percent(&record);
+        let debug = record.relay.is_some().then(debug::DebugLog::default);
         Self {
             record,
             status,
@@ -137,6 +141,7 @@ impl Session {
             log_tail: LogTail::default(),
             recent: VecDeque::new(),
             restart_pending: None,
+            debug,
         }
     }
 
@@ -303,6 +308,9 @@ pub struct LaunchRequest {
     pub device: Option<String>,
     pub host: String,
     pub port: u16,
+    /// Put a debug relay on `port` that records every generation request, and
+    /// move the server itself to a private loopback port.
+    pub debug: bool,
 }
 
 /// Owns the supervisor and the set of tracked sessions.
@@ -313,6 +321,8 @@ pub struct SessionManager {
     pub sessions: Vec<Session>,
     persistence_errors: Vec<String>,
     health_checks: health::HealthChecks,
+    /// The llmctl binary, which a debug session's relay runs as.
+    relay_exe: Option<PathBuf>,
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -332,6 +342,7 @@ impl SessionManager {
             sessions: Vec::new(),
             persistence_errors: Vec::new(),
             health_checks: health::HealthChecks::default(),
+            relay_exe: relay_exe(),
         };
         mgr.rediscover();
         mgr
@@ -359,6 +370,7 @@ impl SessionManager {
             sessions: Vec::new(),
             persistence_errors: Vec::new(),
             health_checks: health::HealthChecks::default(),
+            relay_exe: None,
         };
         mgr.rediscover();
         mgr
@@ -386,6 +398,10 @@ impl SessionManager {
                 session.context.size = context::capacity_from_head(&session.record.log_file, parse);
                 self.sessions.push(session);
             } else {
+                // The relay watches its server and leaves with it, but one
+                // started by an older llmctl, or left behind by a crash, would
+                // hold the session's port for good.
+                stop_relay(self.supervisor.as_ref(), &record);
                 record.delete(&self.dir);
             }
         }
@@ -396,16 +412,36 @@ impl SessionManager {
     /// preferred one is taken. Returns the index of the new session.
     pub fn launch(&mut self, req: LaunchRequest) -> Result<usize> {
         let port = self.resolve_port(req.port, None);
+        let upstream = if req.debug { Some(self.private_port()?) } else { None };
 
         // Every backend emits an explicit `--port`, so the resolved port can be
-        // patched into the finished argv rather than rebuilding it.
+        // patched into the finished argv rather than rebuilding it. Behind a
+        // relay the server takes the private port, on loopback only.
         let mut command = req.command;
-        set_port_arg(&mut command.argv, port);
+        set_port_arg(&mut command.argv, upstream.unwrap_or(port));
+        if upstream.is_some() {
+            set_arg(&mut command.argv, "--host", "127.0.0.1");
+        }
 
         let id = next_id();
         let log_file = supervisor::log_path(&self.log_dir, &id);
         let spec = LaunchSpec { argv: command.argv.clone(), log_file: log_file.clone() };
         let spawned = self.supervisor.spawn(&spec)?;
+        let relay = match upstream {
+            Some(upstream) => {
+                let transcript = transcript_path(&self.log_dir, &id);
+                let relay =
+                    self.spawn_relay(&req.host, port, upstream, transcript, spawned.pid, &log_file);
+                match relay {
+                    Ok(relay) => Some(relay),
+                    Err(error) => {
+                        let _ = self.supervisor.kill(spawned.pid);
+                        return Err(error);
+                    }
+                }
+            }
+            None => None,
+        };
 
         let record = SessionRecord {
             id,
@@ -424,6 +460,7 @@ impl SessionManager {
             log_file,
             download: req.download,
             started_unix: now_unix(),
+            relay,
         };
         if let Err(error) = record.save(&self.dir) {
             self.persistence_errors.push(format!(
@@ -525,7 +562,7 @@ impl SessionManager {
         let (pid, binary, model_path, port) = {
             let s = self.sessions.get(idx)?;
             let binary = s.record.command.first().cloned().unwrap_or_default();
-            (s.record.pid, binary, s.record.model_path.clone(), s.record.port)
+            (s.record.pid, binary, s.record.model_path.clone(), s.record.server_port())
         };
         let exe = std::path::Path::new(&binary)
             .file_name()
@@ -579,6 +616,12 @@ impl SessionManager {
     pub fn refresh(&mut self) {
         self.poll_health();
         for idx in 0..self.sessions.len() {
+            let session = &mut self.sessions[idx];
+            if let (Some(log), Some(relay)) =
+                (session.debug.as_mut(), session.record.relay.as_ref())
+            {
+                log.poll(&relay.transcript);
+            }
             // A restart in flight owns this session until its replacement is up:
             // the old pid is on its way out and the new one does not exist yet,
             // so sampling it would only misread the gap as a crash.
@@ -589,6 +632,7 @@ impl SessionManager {
                 continue;
             }
             if self.live_pid(idx).is_none() {
+                stop_relay(self.supervisor.as_ref(), &self.sessions[idx].record);
                 let s = &mut self.sessions[idx];
                 s.status =
                     if s.requested_stop { SessionStatus::Stopped } else { SessionStatus::Crashed };
@@ -650,6 +694,7 @@ impl SessionManager {
     /// SIGTERM the server (re-acquiring the real pid behind a launcher wrapper).
     pub fn stop(&mut self, idx: usize) -> Result<()> {
         self.sessions.get_mut(idx).ok_or_else(|| anyhow!("no such session"))?.requested_stop = true;
+        stop_relay(self.supervisor.as_ref(), &self.sessions[idx].record);
         match self.live_pid(idx) {
             Some(pid) => self.supervisor.stop(pid),
             None => Ok(()), // already gone
@@ -659,6 +704,7 @@ impl SessionManager {
     /// SIGKILL the server (re-acquiring the real pid behind a launcher wrapper).
     pub fn kill(&mut self, idx: usize) -> Result<()> {
         self.sessions.get_mut(idx).ok_or_else(|| anyhow!("no such session"))?.requested_stop = true;
+        stop_relay(self.supervisor.as_ref(), &self.sessions[idx].record);
         match self.live_pid(idx) {
             Some(pid) => self.supervisor.kill(pid),
             None => Ok(()),
@@ -686,6 +732,8 @@ impl SessionManager {
         if let Some(pid) = live {
             let _ = self.supervisor.stop(pid);
         }
+        // The replacement gets a relay of its own, watching its own process.
+        stop_relay(self.supervisor.as_ref(), &self.sessions[idx].record);
 
         let session = &mut self.sessions[idx];
         session.restart_pending = Some(PendingRestart {
@@ -757,12 +805,39 @@ impl SessionManager {
     fn spawn_replacement(&mut self, idx: usize, pending: PendingRestart) -> Result<()> {
         let mut command = pending.argv;
         let port = self.resolve_port(pending.preferred_port, Some(idx));
-        set_port_arg(&mut command, port);
+        let old_relay = self.sessions[idx].record.relay.clone();
+        let upstream = match old_relay {
+            Some(_) => Some(self.private_port()?),
+            None => None,
+        };
+        set_port_arg(&mut command, upstream.unwrap_or(port));
 
         let id = next_id();
         let log_file = supervisor::log_path(&self.log_dir, &id);
         let spec = LaunchSpec { argv: command.clone(), log_file: log_file.clone() };
         let spawned = self.supervisor.spawn(&spec)?;
+        // The transcript carries over, so the Debug pane keeps the requests
+        // the session served before the restart.
+        let relay = match (old_relay, upstream) {
+            (Some(old), Some(upstream)) => {
+                let host = self.sessions[idx].record.host.clone();
+                match self.spawn_relay(
+                    &host,
+                    port,
+                    upstream,
+                    old.transcript,
+                    spawned.pid,
+                    &log_file,
+                ) {
+                    Ok(relay) => Some(relay),
+                    Err(error) => {
+                        let _ = self.supervisor.kill(spawned.pid);
+                        return Err(error);
+                    }
+                }
+            }
+            _ => None,
+        };
 
         let session = &mut self.sessions[idx];
         let old_record = session.record.clone();
@@ -772,6 +847,7 @@ impl SessionManager {
         session.record.command = command;
         session.record.log_file = log_file;
         session.record.started_unix = now_unix();
+        session.record.relay = relay;
         match session.record.save(&self.dir) {
             Ok(()) => old_record.delete(&self.dir),
             Err(error) => self.persistence_errors.push(format!(
@@ -808,6 +884,13 @@ impl SessionManager {
             return false;
         }
         session.record.delete(&self.dir);
+        // A transcript holds whole conversations; it goes with the session
+        // rather than accumulating unseen.
+        if let Some(relay) = &session.record.relay {
+            for path in [relay.transcript.clone(), crate::relay::rotated(&relay.transcript)] {
+                let _ = std::fs::remove_file(path);
+            }
+        }
         self.sessions.remove(idx);
         true
     }
@@ -820,7 +903,7 @@ impl SessionManager {
             .iter()
             .enumerate()
             .filter(|(i, s)| Some(*i) != except && !s.status.is_terminal())
-            .map(|(_, s)| s.record.port)
+            .flat_map(|(_, s)| [s.record.port, s.record.server_port()])
             .collect();
 
         let mut port = preferred.max(1);
@@ -831,6 +914,69 @@ impl SessionManager {
             port = port.saturating_add(1);
         }
         preferred
+    }
+
+    /// A free loopback port for a server behind a debug relay, chosen by the
+    /// kernel so it stays clear of the ports users pick.
+    fn private_port(&self) -> Result<u16> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|error| anyhow!("no free loopback port for the server: {error}"))?;
+        Ok(listener.local_addr()?.port())
+    }
+
+    /// Start the relay that records a debug session's requests, listening on
+    /// the session's endpoint and forwarding to its server.
+    fn spawn_relay(
+        &mut self,
+        host: &str,
+        port: u16,
+        upstream: u16,
+        transcript: PathBuf,
+        server_pid: i32,
+        log_file: &std::path::Path,
+    ) -> Result<RelayRecord> {
+        let exe = self
+            .relay_exe
+            .clone()
+            .ok_or_else(|| anyhow!("cannot find the llmctl binary to run the debug relay"))?;
+        let args = crate::relay::Args {
+            host: host.to_string(),
+            port,
+            upstream,
+            transcript: transcript.clone(),
+            watch: Some(server_pid),
+        };
+        let spec = LaunchSpec { argv: args.argv(&exe), log_file: log_file.to_path_buf() };
+        let spawned = self.supervisor.spawn(&spec)?;
+        Ok(RelayRecord { pid: spawned.pid, upstream_port: upstream, transcript })
+    }
+}
+
+/// The running llmctl binary, for starting relays. Replacing the binary while
+/// llmctl runs (a `cargo install` over it) leaves `/proc/self/exe` pointing at
+/// a deleted file; the new one at the same path is what a relay should run.
+fn relay_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let text = exe.to_string_lossy();
+    match text.strip_suffix(" (deleted)") {
+        Some(path) => Some(PathBuf::from(path)),
+        None => Some(exe),
+    }
+}
+
+/// A debug session's transcript, beside its log.
+fn transcript_path(log_dir: &std::path::Path, id: &str) -> PathBuf {
+    log_dir.join(format!("session-{id}.debug.jsonl"))
+}
+
+/// Stop a session's relay, if it has one still running. The relay is
+/// recognized by its transcript path, so a recycled pid is left alone.
+fn stop_relay(supervisor: &dyn SessionSupervisor, record: &SessionRecord) {
+    if let Some(relay) = &record.relay
+        && proc::is_alive(relay.pid)
+        && proc::cmdline_matches(relay.pid, &relay.transcript.display().to_string())
+    {
+        let _ = supervisor.stop(relay.pid);
     }
 }
 
@@ -880,10 +1026,15 @@ fn slug(s: &str) -> String {
 
 /// Replace the value following `--port` in an argv (used on restart).
 fn set_port_arg(argv: &mut [String], port: u16) {
-    if let Some(i) = argv.iter().position(|a| a == "--port")
+    set_arg(argv, "--port", &port.to_string());
+}
+
+/// Replace the value following `flag` in an argv.
+fn set_arg(argv: &mut [String], flag: &str, value: &str) {
+    if let Some(i) = argv.iter().position(|a| a == flag)
         && let Some(v) = argv.get_mut(i + 1)
     {
-        *v = port.to_string();
+        *v = value.to_string();
     }
 }
 
@@ -935,6 +1086,7 @@ mod tests {
                 device: None,
                 host: "127.0.0.1".into(),
                 port: 18934,
+                debug: false,
             })
             .unwrap();
         assert_eq!(manager.sessions[index].record.pid, i32::MAX);
@@ -972,6 +1124,31 @@ mod tests {
         assert_eq!(recent.back().map(String::as_str), Some("line 399"));
     }
 
+    /// A debug session's server listens privately; its record still names the
+    /// public port, and records from before the relay existed still load.
+    #[test]
+    fn a_relayed_record_finds_its_server_on_the_private_port() {
+        let json = r#"{"id":"1","name":"n","runtime":"llama.cpp","model":"m",
+            "model_path":"/m.gguf","profile":"p","pid":7,"host":"127.0.0.1","port":8000,
+            "command":["llama-server"],"log_file":"/l","started_unix":0}"#;
+        let mut record: SessionRecord = serde_json::from_str(json).unwrap();
+        assert_eq!((record.relay.as_ref(), record.server_port()), (None, 8000));
+        assert!(!serde_json::to_string(&record).unwrap().contains("relay"));
+
+        record.relay =
+            Some(RelayRecord { pid: 8, upstream_port: 41234, transcript: "/t.jsonl".into() });
+        let record: SessionRecord =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert_eq!((record.port, record.server_port()), (8000, 41234));
+        assert_eq!(record.endpoint(), "http://127.0.0.1:8000/v1");
+
+        let mut argv: Vec<String> =
+            ["s", "--host", "0.0.0.0", "--port", "8000"].map(String::from).to_vec();
+        set_port_arg(&mut argv, 41234);
+        set_arg(&mut argv, "--host", "127.0.0.1");
+        assert_eq!(argv, ["s", "--host", "127.0.0.1", "--port", "41234"]);
+    }
+
     #[test]
     fn the_log_tail_hands_out_its_newest_lines() {
         let session = Session::new(
@@ -992,6 +1169,7 @@ mod tests {
                 log_file: Default::default(),
                 download: None,
                 started_unix: 0,
+                relay: None,
             },
             SessionStatus::Running,
         )
@@ -1069,6 +1247,7 @@ mod tests {
                 log_file: PathBuf::new(),
                 download: None,
                 started_unix: 0,
+                relay: None,
             }
         }
 
@@ -1158,6 +1337,7 @@ mod tests {
             device: None,
             host: "127.0.0.1".into(),
             port: 18900,
+            debug: false,
         };
 
         let mut mgr = SessionManager::new(sess_dir.clone(), log_dir.clone());
@@ -1262,6 +1442,7 @@ mod tests {
             device: None,
             host: "127.0.0.1".into(),
             port: 18930,
+            debug: false,
         };
 
         let mut mgr = SessionManager::new(sess_dir.clone(), log_dir.clone());
@@ -1325,6 +1506,7 @@ mod tests {
                 log_file: base.join("dead.log"),
                 download: None,
                 started_unix: 0,
+                relay: None,
             },
             SessionStatus::Crashed,
         ));
@@ -1385,6 +1567,7 @@ mod tests {
                 log_file: base.join("broken.log"),
                 download: None,
                 started_unix: 0,
+                relay: None,
             },
             SessionStatus::Crashed,
         ));
@@ -1423,6 +1606,7 @@ mod tests {
             log_file: base.join("s.log"),
             download: None,
             started_unix: 0,
+            relay: None,
         };
         for (id, runtime) in
             [("a", "llama.cpp"), ("b", "FastFlowLM"), ("c", "llama.cpp"), ("d", "FastFlowLM")]
@@ -1461,6 +1645,7 @@ mod tests {
             log_file: base.join("s.log"),
             download: None,
             started_unix: 0,
+            relay: None,
         };
 
         // A local launch: the file it loaded is on the record, so the name says

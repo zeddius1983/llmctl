@@ -6,6 +6,7 @@ mod discovery;
 mod domain;
 mod persistence;
 mod profiles;
+mod relay;
 mod runtime;
 mod session;
 mod ui;
@@ -16,6 +17,13 @@ use crate::app::App;
 use crate::config::{Config, Paths};
 
 fn main() -> Result<()> {
+    // A debug session's relay is this same binary, started detached by the
+    // Session Manager; it never draws a screen.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(relay::SUBCOMMAND) {
+        return relay::run(&args[2..]);
+    }
+
     let paths = Paths::resolve()?;
     paths.ensure_dirs()?;
     init_tracing(&paths);

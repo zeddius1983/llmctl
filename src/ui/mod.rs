@@ -30,6 +30,7 @@ use crate::domain::human_size;
 use crate::session::throughput::{Phase, format_rate};
 use crate::session::{Session, SessionStatus, format_uptime};
 
+mod debug;
 mod monitor;
 
 const ACCENT: Color = Color::Yellow;
@@ -83,6 +84,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Screen::Browser => draw_browser(frame, app),
         Screen::Sessions => draw_sessions(frame, app),
         Screen::Logs => draw_logs(frame, app),
+        Screen::Debug => draw_debug(frame, app),
     }
 
     if app.modals.help() {
@@ -354,7 +356,11 @@ fn render_option_detail(frame: &mut Frame, area: Rect, app: &App) {
                 kv("Range", o.range.as_deref().unwrap_or("free-form")),
                 Line::raw(""),
                 Line::from("CLI".bold()),
-                Line::from(o.spec.cli),
+                Line::from(if o.spec.cli.is_empty() {
+                    "(llmctl's own, not passed on)"
+                } else {
+                    o.spec.cli
+                }),
                 Line::raw(""),
                 Line::from(o.spec.description),
             ])
@@ -610,6 +616,20 @@ fn draw_sessions(frame: &mut Frame, app: &mut App) {
                 app.session_view.pane_log_back =
                     render_session_log(frame, detail, app.selected_server_session(), back);
             }
+            // Moving onto a session that does not record shows its Monitor.
+            SessionPane::Debug
+                if app.selected_server_session().is_some_and(|s| s.debug.is_some()) =>
+            {
+                let back = debug::render(
+                    frame,
+                    detail,
+                    session_pane_block(SessionPane::Debug, true),
+                    app.selected_server_session(),
+                    app.session_view.debug_pick.as_deref(),
+                    app.session_view.debug_back,
+                );
+                app.session_view.debug_back = back;
+            }
             _ => render_session_monitor(frame, detail, app),
         }
     }
@@ -630,22 +650,28 @@ fn draw_sessions(frame: &mut Frame, app: &mut App) {
             }
         }
     } else {
+        let recording = app.selected_server_session().is_some_and(|s| s.debug.is_some());
         let pane = match app.session_view.pane {
             SessionPane::Monitor => ("l", "log"),
-            SessionPane::Log => ("l", "monitor"),
+            SessionPane::Log if recording => ("l", "debug"),
+            SessionPane::Debug if !recording => ("l", "log"),
+            SessionPane::Log | SessionPane::Debug => ("l", "monitor"),
         };
-        vec![
-            ("x", "stop"),
-            ("K", "kill"),
-            ("R", "restart"),
-            pane,
-            ("L", "full log"),
+        let debugging = app.session_view.pane == SessionPane::Debug && recording;
+        let mut keys = vec![("x", "stop"), ("K", "kill"), ("R", "restart"), pane];
+        if debugging {
+            keys.extend([("[/]", "request"), ("PgUp/PgDn", "scroll"), ("L", "full view")]);
+        } else {
+            keys.push(("L", "full log"));
+        }
+        keys.extend([
             ("c", "copy url"),
             ("y", "yank cmd"),
             ("d", "remove"),
             ("Esc", "back"),
             ("q", "quit"),
-        ]
+        ]);
+        keys
     };
     render_keyline(frame, footer, &keys);
 }
@@ -1028,7 +1054,8 @@ fn render_session_log(
     session: Option<&Session>,
     back: usize,
 ) -> usize {
-    let mut block = session_pane_block(SessionPane::Log);
+    let recording = session.is_some_and(|s| s.debug.is_some());
+    let mut block = session_pane_block(SessionPane::Log, recording);
     let Some(session) = session else {
         frame.render_widget(block, area);
         return 0;
@@ -1099,14 +1126,14 @@ fn render_session_monitor(frame: &mut Frame, area: Rect, app: &App) {
     let (block, text) = if let Some(session) = app.selected_server_session() {
         let width = usize::from(area.width.saturating_sub(2));
         (
-            session_pane_block(SessionPane::Monitor),
+            session_pane_block(SessionPane::Monitor, session.debug.is_some()),
             monitor::monitor_lines(session, width, Instant::now()),
         )
     } else if let Some(download) = app.selected_model_download() {
         let width = usize::from(area.width.saturating_sub(2));
         (download_pane_block(), monitor::download_lines(download, width))
     } else {
-        frame.render_widget(session_pane_block(SessionPane::Monitor), area);
+        frame.render_widget(session_pane_block(SessionPane::Monitor, false), area);
         return;
     };
     frame.render_widget(Paragraph::new(text).block(block).wrap(Wrap { trim: false }), area);
@@ -1154,6 +1181,40 @@ fn draw_logs(frame: &mut Frame, app: &mut App) {
 
     let keys =
         [("j/k", "scroll"), ("g/G", "top/tail"), ("F5", "reload"), ("Esc", "back"), ("q", "quit")];
+    render_keyline(frame, footer, &keys);
+}
+
+/// A debug session's recorded requests over the whole screen.
+fn draw_debug(frame: &mut Frame, app: &mut App) {
+    let [header, body, footer] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)])
+            .areas(frame.area());
+    let name = app.selected_server_session().map(|s| s.record.name.clone()).unwrap_or_default();
+    let following = app.session_view.debug_pick.is_none() && app.session_view.debug_back == 0;
+    let title = Line::from(vec![
+        Span::styled(format!(" {ICON_LOG}  Debug — {name}"), Style::default().fg(ACCENT).bold()),
+        Span::styled(
+            if following { "  [following]" } else { "" }.to_string(),
+            Style::default().fg(Color::Green),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(title), header);
+    let back = debug::render(
+        frame,
+        body,
+        pane_block("Requests", true),
+        app.selected_server_session(),
+        app.session_view.debug_pick.as_deref(),
+        app.session_view.debug_back,
+    );
+    app.session_view.debug_back = back;
+    let keys = [
+        ("[/]", "request"),
+        ("j/k", "scroll"),
+        ("g/G", "top/follow"),
+        ("Esc", "back"),
+        ("q", "quit"),
+    ];
     render_keyline(frame, footer, &keys);
 }
 
@@ -1259,8 +1320,9 @@ fn render_help(frame: &mut Frame, area: Rect) {
         help_row("t", "session manager"),
         help_row("x / K", "stop / kill / cancel"),
         help_row("R", "restart / resume"),
-        help_row("l / →", "session log beside the list"),
-        help_row("L", "log full screen"),
+        help_row("l / →", "cycle monitor / log / debug beside the list"),
+        help_row("L", "log (or debug requests) full screen"),
+        help_row("[ / ]", "debug: older / newer request"),
         help_row("c", "copy endpoint"),
         Line::raw(""),
         Line::from("General".bold()),
@@ -1425,10 +1487,11 @@ fn pane_block(title: &str, focused: bool) -> Block<'static> {
         .title(title)
 }
 
-/// The column beside the session list, titled with both of its views —
-/// ` Monitor │ Log ` — and the one on screen picked out, so `l` reads as a
-/// switch between two named things rather than a key to remember.
-fn session_pane_block(showing: SessionPane) -> Block<'static> {
+/// The column beside the session list, titled with its views — ` Monitor │ Log `,
+/// and ` │ Debug ` for a session that records its requests — with the one on
+/// screen picked out, so `l` reads as a switch between named things rather
+/// than a key to remember.
+fn session_pane_block(showing: SessionPane, recording: bool) -> Block<'static> {
     let view = |name: &'static str, pane: SessionPane| {
         if pane == showing {
             Span::styled(
@@ -1443,11 +1506,18 @@ fn session_pane_block(showing: SessionPane) -> Block<'static> {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::DarkGray))
-        .title(Line::from(vec![
-            view("Monitor", SessionPane::Monitor),
-            Span::styled("│", Style::default().fg(Color::DarkGray)),
-            view("Log", SessionPane::Log),
-        ]))
+        .title(Line::from({
+            let mut views = vec![
+                view("Monitor", SessionPane::Monitor),
+                Span::styled("│", Style::default().fg(Color::DarkGray)),
+                view("Log", SessionPane::Log),
+            ];
+            if recording {
+                views.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
+                views.push(view("Debug", SessionPane::Debug));
+            }
+            views
+        }))
 }
 
 /// A download's Monitor has no Log beside it: a transfer writes none.
@@ -1745,6 +1815,7 @@ mod tests {
                     .unwrap()
                     .as_secs()
                     - 9_240,
+                relay: None,
             },
             crate::session::SessionStatus::Running,
             throughput,

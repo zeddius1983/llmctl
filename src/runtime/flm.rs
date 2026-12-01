@@ -154,6 +154,7 @@ pub static SPECS: &[OptionSpec] = &[
         step: 1.0,
         description: "TCP port the server listens on (FastFlowLM's own default is 52625).",
     },
+    super::DEBUG_OPTION,
 ];
 
 /// Options `flm` applies its own default to when the flag is absent. Everything
@@ -164,6 +165,7 @@ fn omit_token(key: &str) -> Option<&'static str> {
         // health checks, and an explicit --port is what lets us re-acquire the
         // server process by command line (see `session::proc::find_server`).
         "host" | "port" => None,
+        "debug" => Some("off"),
         _ => Some(crate::profiles::registry::DEFAULT),
     }
 }
@@ -1863,6 +1865,7 @@ mod tests {
                 device: None,
                 host: "127.0.0.1".into(),
                 port,
+                debug: false,
             })
             .expect("launch");
 

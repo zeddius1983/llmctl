@@ -60,14 +60,16 @@ src/
                  llama_cpp.rs (discovery, option table, /health), llama_cpp/command.rs (named requests),
                  flm.rs (FastFlowLM: flm discovery+validate, catalog, options,
                  resumable Hub downloads)
+  relay/         the debug relay (`llmctl relay …`): mod.rs (HTTP forwarder),
+                 transcript.rs (JSONL events + reply assembly across API dialects)
   profiles/      registry.rs (OptionSchema + CLI rules), templates.rs
                  (Template type; tables live with the backends), store.rs
                  (per-model YAML), mod.rs (resolution layering)
   session/       command.rs (argv/display), supervisor.rs (owned children, setsid/signals),
                  record.rs (session-<id>.json), proc.rs (/proc), health.rs (/health),
-                 mod.rs (SessionManager)
+                 debug.rs (transcript follower), mod.rs (SessionManager)
   ui/            ratatui rendering (browser columns, Session Manager, log view, footer, prompts, help);
-                 monitor.rs (the Session Manager's Monitor pane)
+                 monitor.rs (the Session Manager's Monitor pane), debug.rs (its Debug pane)
 docs/            requirements, architecture, decisions (ADRs), roadmap
 ```
 
@@ -97,6 +99,8 @@ legacy profile migration), `~/.cache/llmctl/` (models.json, llama-server.help.tx
 - Runtimes behind a `RuntimeBackend` trait; the vLLM stub deleted — ADR-011.
 - FastFlowLM as a curated, virtual, tag-addressed catalog on the AMD NPU — ADR-012.
 - llmctl downloads FastFlowLM models from the Hub, not via `flm pull` — ADR-013.
+- Opt-in `debug` sessions record requests through a detached relay on the
+  public port, the server on a private loopback port — ADR-022.
 
 ## Coding standards
 

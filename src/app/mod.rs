@@ -177,6 +177,8 @@ pub enum SessionPane {
     Monitor,
     /// A live tail of the selected session's log.
     Log,
+    /// The requests a debug session recorded, read as conversations.
+    Debug,
 }
 
 /// The top-level screen the UI is showing.
@@ -188,6 +190,8 @@ pub enum Screen {
     Sessions,
     /// A session's log tail.
     Logs,
+    /// A debug session's recorded requests, full screen.
+    Debug,
 }
 
 /// The four navigable panes. The Info pane is always visible and never focused;
@@ -855,6 +859,7 @@ impl App {
             Screen::Browser => self.on_key_browser(key),
             Screen::Sessions => self.on_key_sessions(key),
             Screen::Logs => self.on_key_logs(key),
+            Screen::Debug => self.on_key_debug(key),
         }
     }
 
@@ -1165,7 +1170,12 @@ impl App {
             KeyCode::Char('y') => self.yank_session_command(),
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => self.toggle_session_pane(),
             KeyCode::Char('h') | KeyCode::Left => self.session_view.pane = SessionPane::Monitor,
+            KeyCode::Char('L') if self.session_view.pane == SessionPane::Debug => self.open_debug(),
             KeyCode::Char('L') => self.open_logs(),
+            KeyCode::Char('[') if self.debug_shown() => self.step_exchange(-1),
+            KeyCode::Char(']') if self.debug_shown() => self.step_exchange(1),
+            KeyCode::PageUp if self.debug_shown() => self.scroll_debug(-10),
+            KeyCode::PageDown if self.debug_shown() => self.scroll_debug(10),
             KeyCode::F(5) => {
                 self.sessions.rediscover();
                 self.sync_session_selection();
@@ -1207,6 +1217,71 @@ impl App {
         }
     }
 
+    /// Key handling for the full-screen Debug view.
+    fn on_key_debug(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Esc | KeyCode::Char('L') | KeyCode::Char('h') | KeyCode::Left => {
+                self.screen = Screen::Sessions
+            }
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_debug(1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_debug(-1),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_debug(10),
+            KeyCode::PageUp => self.scroll_debug(-10),
+            KeyCode::Char('g') | KeyCode::Home => self.session_view.debug_back = usize::MAX,
+            KeyCode::Char('G') | KeyCode::End => {
+                // Back to following the newest request as it streams.
+                self.session_view.debug_pick = None;
+                self.session_view.debug_back = 0;
+            }
+            KeyCode::Char('[') => self.step_exchange(-1),
+            KeyCode::Char(']') => self.step_exchange(1),
+            _ => {}
+        }
+    }
+
+    /// Whether the Debug pane is what the column beside the list shows.
+    fn debug_shown(&self) -> bool {
+        self.session_view.pane == SessionPane::Debug
+            && self.session_view.detail_pane_visible
+            && self.selected_server_session().is_some_and(|s| s.debug.is_some())
+    }
+
+    /// Move to an older (`-1`) or newer (`1`) recorded request, showing it from
+    /// its top. Reaching the newest goes back to following it.
+    fn step_exchange(&mut self, delta: isize) {
+        let Some(log) = self.selected_server_session().and_then(|s| s.debug.as_ref()) else {
+            return;
+        };
+        let total = log.exchanges.len();
+        if total == 0 {
+            return;
+        }
+        let current = self
+            .session_view
+            .debug_pick
+            .as_ref()
+            .and_then(|id| log.exchanges.iter().position(|e| &e.id == id))
+            .unwrap_or(total - 1);
+        let next = current.saturating_add_signed(delta).min(total - 1);
+        self.session_view.debug_pick = (next + 1 < total).then(|| log.exchanges[next].id.clone());
+        self.session_view.debug_back = usize::MAX;
+    }
+
+    /// Scroll the Debug view by `rows`, positive towards the end.
+    fn scroll_debug(&mut self, rows: isize) {
+        let back = self.session_view.debug_back.min(isize::MAX as usize) as isize - rows;
+        self.session_view.debug_back = back.max(0) as usize;
+    }
+
+    /// Open the selected debug session's requests full screen (`L` from the
+    /// Debug pane).
+    fn open_debug(&mut self) {
+        if self.selected_server_session().is_some_and(|s| s.debug.is_some()) {
+            self.screen = Screen::Debug;
+        }
+    }
+
     // --- Session manager / launch ------------------------------------------
 
     /// Switch to the Session Manager screen, refreshing live status first.
@@ -1223,8 +1298,11 @@ impl App {
 
     fn move_session(&mut self, delta: isize) {
         self.session_view.move_selection(delta, self.async_job_count());
-        // The scroll-back belongs to the log that was on screen.
+        // The scroll-back belongs to the log that was on screen, and the
+        // picked request to the session that recorded it.
         self.session_view.pane_log_back = 0;
+        self.session_view.debug_pick = None;
+        self.session_view.debug_back = 0;
     }
 
     /// The mouse wheel scrolls what the pointer is over: the browser's current
@@ -1256,6 +1334,9 @@ impl App {
         match self.screen {
             Screen::Browser if over(self.browser.current_area) => self.move_selection(delta),
             Screen::Browser => {}
+            Screen::Sessions if over(self.session_view.detail_area) && self.debug_shown() => {
+                self.scroll_debug(delta * WHEEL_ROWS)
+            }
             Screen::Sessions if over(self.session_view.detail_area) => {
                 if self.session_view.pane == SessionPane::Log
                     && self.selected_server_index().is_some()
@@ -1273,6 +1354,7 @@ impl App {
                 let scroll = self.session_view.log_scroll as isize + delta * WHEEL_ROWS;
                 self.session_view.log_scroll = scroll.clamp(0, u16::MAX as isize) as u16;
             }
+            Screen::Debug => self.scroll_debug(delta * WHEEL_ROWS),
         }
     }
 
@@ -1320,6 +1402,7 @@ impl App {
             profile: profile.name.clone(),
             host,
             port,
+            debug: option_value(&options, "debug").as_deref() == Some("on"),
         })
     }
 
@@ -1852,9 +1935,14 @@ impl App {
             self.open_logs();
             return;
         }
+        // A recording session has a third view; the others swap between two.
+        let recording = self.selected_server_session().is_some_and(|s| s.debug.is_some());
         self.session_view.pane = match self.session_view.pane {
             SessionPane::Monitor => SessionPane::Log,
-            SessionPane::Log => SessionPane::Monitor,
+            SessionPane::Log if recording => SessionPane::Debug,
+            // Left on Debug by a session that records; this one shows Monitor.
+            SessionPane::Debug if !recording => SessionPane::Log,
+            SessionPane::Log | SessionPane::Debug => SessionPane::Monitor,
         };
         self.session_view.pane_log_back = 0;
     }
@@ -2912,7 +3000,12 @@ impl App {
             Pane::Options => self.browser.options.selected().map(|o| {
                 (
                     o.spec.key.to_string(),
-                    format!("current {} · default {} · {}", o.value, o.default, o.spec.cli),
+                    format!(
+                        "current {} · default {} · {}",
+                        o.value,
+                        o.default,
+                        if o.spec.cli.is_empty() { "llmctl" } else { o.spec.cli }
+                    ),
                 )
             }),
         }
@@ -3945,6 +4038,7 @@ mod tests {
             device: None,
             host: "127.0.0.1".into(),
             port: 52625,
+            debug: false,
         };
         app.sessions.launch(req).expect("launch stand-in");
 
@@ -4183,6 +4277,7 @@ mod tests {
                     log_file: Default::default(),
                     download: None,
                     started_unix: 0,
+                    relay: None,
                 },
                 SessionStatus::Running,
                 Default::default(),

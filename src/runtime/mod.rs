@@ -441,6 +441,21 @@ pub trait RuntimeBackend: Send + Sync {
     }
 }
 
+/// The `debug` option, shared by every runtime: record each generation
+/// request, the model's reasoning, and its answer for the Session Manager's
+/// Debug pane. llmctl acts on it itself (see [`crate::relay`]); it never
+/// reaches the server's command line, which an empty `cli` marks.
+pub const DEBUG_OPTION: OptionSpec = OptionSpec {
+    key: "debug",
+    cli: "",
+    kind: OptionKind::Enum(&["off", "on"]),
+    default: "off",
+    step: 1.0,
+    description: "Record every chat request, the model's reasoning and its answer for the \
+                  Session Manager's Debug pane. llmctl relays the port and the server moves \
+                  to a private loopback port.",
+};
+
 /// The built-in templates of a runtime identified only by name.
 ///
 /// The profile store keys everything by runtime *name*, because that is what it
