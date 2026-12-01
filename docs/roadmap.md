@@ -326,6 +326,13 @@ accelerators; it launches `llama-server --device none`, so the whole model runs
 on the CPU without also having to zero `gpu-layers`. The Session Manager reports
 it as `CPU`.
 
+### Download Monitor — `feature/download-monitor`
+
+A selected download's pane matches the session Monitor: a status header
+(`⇩ Downloading 46% · repo/file · 3m 12s left`), a full-width Speed tile with a
+per-second history and average, and a `Downloaded` bar. Hub transfers report
+progress at least every 250 ms so slow links chart smoothly. See ADR-021.
+
 ## Next (post-v0.3.1)
 
 ### Online Hugging Face follow-ups

@@ -5,6 +5,8 @@
 //! tiles pair its decode and prefill rates with their recent history, and a
 //! bar shows how full the context is. Only what the server itself reports is
 //! here: the machine's GPU, CPU and memory are left to nvtop and btop.
+//! A selected download gets the same treatment: a header with its status and
+//! name, a speed tile with its history, and a progress bar.
 //! Everything is built as text — borders, sparklines and bars are box-drawing
 //! and block characters — so the layout is a pure function of the session,
 //! testable without a terminal.
@@ -14,7 +16,8 @@ use std::time::Instant;
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 
-use super::{ACCENT, pad_right, status_color, truncate_right};
+use super::{ACCENT, download_size, pad_right, status_color, truncate_left, truncate_right};
+use crate::app::{ModelDownload, ModelDownloadStatus};
 use crate::session::throughput::{Activity, Phase, format_rate};
 use crate::session::{Session, SessionStatus, format_uptime};
 
@@ -64,6 +67,145 @@ pub(super) fn monitor_lines(session: &Session, width: usize, now: Instant) -> Te
         lines.extend(context);
     }
     Text::from(lines)
+}
+
+/// The Monitor for a download: its header, a speed tile, and how much of it
+/// has arrived, then whatever its state has to say — where it landed, why it
+/// failed, how to resume it.
+pub(super) fn download_lines(download: &ModelDownload, width: usize) -> Text<'static> {
+    let mut lines = vec![download_header(download, width), Line::raw("")];
+
+    let downloading = matches!(download.status, ModelDownloadStatus::Downloading);
+    let rate = &download.rate;
+    let history: Vec<Option<f64>> = rate.history().map(Some).collect();
+    let current = rate.current().filter(|_| downloading);
+    let mut value = current.map_or("—".into(), bytes_per_second);
+    if let Some(average) = rate.average() {
+        value.push_str(&format!("  avg {}", bytes_per_second(average)));
+    }
+    let speed =
+        Tile { label: "Speed", value, ceiling: peak(&history), history, live: current.is_some() };
+    lines.extend(tiles(&[speed], width));
+
+    lines.push(Line::raw(""));
+    lines.extend(download_progress(download, width));
+
+    let detail = match &download.status {
+        ModelDownloadStatus::Downloading => None,
+        ModelDownloadStatus::Cancelling => {
+            Some("Waiting for the transfer worker to preserve its partial file.".into())
+        }
+        ModelDownloadStatus::Downloaded(path) => Some(path.display().to_string()),
+        ModelDownloadStatus::Cancelled => Some("Press R to resume the partial download.".into()),
+        ModelDownloadStatus::Interrupted => Some(
+            "The previous llmctl process stopped. Press R to resume the partial download.".into(),
+        ),
+        ModelDownloadStatus::Failed(error) => Some(error.clone()),
+    };
+    if let Some(detail) = detail {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(detail, Style::default().fg(Color::Gray)));
+    }
+    Text::from(lines)
+}
+
+/// `⇩ Downloading 46% · unsloth/gemma-4-E4B-it-GGUF/…Q4_0 · 3m 12s left`
+///
+/// The session header's shape: status first, then the name. The time left
+/// goes first when the pane is narrow; the name then gives up its start
+/// rather than its end, where the file and quantization are.
+fn download_header(download: &ModelDownload, width: usize) -> Line<'static> {
+    let dot = || Span::styled(" · ", Style::default().fg(Color::DarkGray));
+    let status = download_status(download);
+    let eta = match download.status {
+        ModelDownloadStatus::Downloading => download
+            .rate
+            .eta(download.total_bytes.saturating_sub(download.downloaded_bytes))
+            .map(|left| {
+                Span::styled(
+                    format!("{} left", format_uptime(left.as_secs())),
+                    Style::default().fg(Color::Gray),
+                )
+            }),
+        _ => None,
+    };
+    for keep_eta in [true, false] {
+        let mut tail = Vec::new();
+        if keep_eta && let Some(eta) = &eta {
+            tail.push(dot());
+            tail.push(eta.clone());
+        }
+        let taken = status.width() + dot().width() + tail.iter().map(Span::width).sum::<usize>();
+        let room = width.saturating_sub(taken);
+        if keep_eta && eta.is_some() && room < MIN_NAME {
+            continue;
+        }
+        let mut line = vec![status.clone(), dot()];
+        line.push(Span::styled(
+            truncate_left(&download.model, room.max(MIN_NAME)),
+            Style::default().fg(ACCENT).bold(),
+        ));
+        line.extend(tail);
+        return Line::from(line);
+    }
+    unreachable!("the last arrangement always returns")
+}
+
+/// What the transfer is doing, in the glyphs and colours the session list
+/// uses for the same states.
+fn download_status(download: &ModelDownload) -> Span<'static> {
+    let (text, style) = match &download.status {
+        ModelDownloadStatus::Downloading => (
+            format!("{} Downloading {}%", SessionStatus::Downloading.glyph(), download.percent()),
+            Style::default().fg(Color::Cyan).bold(),
+        ),
+        ModelDownloadStatus::Cancelling => {
+            ("■ Cancelling".into(), Style::default().fg(Color::DarkGray))
+        }
+        ModelDownloadStatus::Downloaded(_) => {
+            ("✓ Downloaded".into(), Style::default().fg(Color::Green).bold())
+        }
+        ModelDownloadStatus::Cancelled => {
+            ("■ Cancelled".into(), Style::default().fg(Color::DarkGray))
+        }
+        ModelDownloadStatus::Interrupted => {
+            ("■ Interrupted".into(), Style::default().fg(Color::DarkGray))
+        }
+        ModelDownloadStatus::Failed(_) => ("✖ Failed".into(), Style::default().fg(Color::Red)),
+    };
+    Span::styled(text, style)
+}
+
+/// `Downloaded         6.4 GB / 14.0 GB  46%` over a bar the pane's width.
+fn download_progress(download: &ModelDownload, width: usize) -> Vec<Line<'static>> {
+    let (done, total) = (download.downloaded_bytes, download.total_bytes);
+    let fraction = if total == 0 { 0.0 } else { done as f64 / total as f64 };
+    let figure =
+        format!("{} / {}  {}%", download_size(done), download_size(total), download.percent());
+    let color = match download.status {
+        ModelDownloadStatus::Downloaded(_) => Color::Green,
+        ModelDownloadStatus::Failed(_) => Color::Red,
+        ModelDownloadStatus::Downloading => Color::Cyan,
+        _ => Color::Gray,
+    };
+    let (filled, empty) = bar(fraction, width);
+    vec![
+        Line::from(vec![
+            Span::styled(
+                pad_right("Downloaded", width.saturating_sub(figure.chars().count())),
+                Style::default().fg(Color::Gray),
+            ),
+            Span::raw(figure).bold(),
+        ]),
+        Line::from(vec![
+            Span::styled(filled, Style::default().fg(color)),
+            Span::styled(empty, Style::default().fg(BORDER)),
+        ]),
+    ]
+}
+
+fn bytes_per_second(rate: f64) -> String {
+    format!("{}/s", download_size(rate.max(0.0).round() as u64))
 }
 
 /// `● Running · http://127.0.0.1:8000/v1 · gemma-4-e4b-it 16K · 38m 32s`
@@ -218,7 +360,8 @@ fn tokens(count: u64) -> String {
 /// A live tile — a request in progress — marks its title and shows its value
 /// in green.
 fn tiles(tiles: &[Tile], width: usize) -> Vec<Line<'static>> {
-    let per_row = if width >= 2 * MIN_TILE + TILE_GAP { 2 } else { 1 };
+    // A lone tile takes the whole width rather than half of it.
+    let per_row = if tiles.len() > 1 && width >= 2 * MIN_TILE + TILE_GAP { 2 } else { 1 };
     let tile_width = if per_row == 2 { (width - TILE_GAP) / 2 } else { width };
     // Inside the border and a space of padding either side.
     let inner = tile_width.saturating_sub(4);
@@ -517,5 +660,68 @@ mod tests {
         assert_eq!(tokens(16384), "16K");
         assert_eq!(tokens(131072), "128K");
         assert_eq!(tokens(10035), "9.8K");
+    }
+
+    fn downloading(model: &str) -> ModelDownload {
+        let mut download = ModelDownload::fixture(
+            model,
+            6_400_000_000,
+            14_000_000_000,
+            ModelDownloadStatus::Downloading,
+        );
+        let start = Instant::now();
+        for second in 0..=20u64 {
+            download
+                .rate
+                .sample(second * 50_000_000, start + std::time::Duration::from_secs(second));
+        }
+        download
+    }
+
+    #[test]
+    fn a_download_header_leads_with_its_status_and_keeps_the_end_of_its_name() {
+        let download =
+            downloading("unsloth/gemma-4-26B-A4B-it-qat-GGUF/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL");
+        let wide = text_of(&download_header(&download, 160));
+        assert!(wide.starts_with("⇩ Downloading 45% · unsloth/gemma"), "{wide}");
+        // 7.6 GB left at 50 MB/s.
+        assert!(wide.ends_with(" · 2m 32s left"), "{wide}");
+        for width in [40, 60, 80, 120] {
+            let line = text_of(&download_header(&download, width));
+            assert!(line.width() <= width, "{width}: {line:?} is {} wide", line.width());
+            assert!(line.starts_with("⇩ Downloading 45% · "), "{line}");
+            assert!(line.contains("Q4_K_XL"), "the quantization survives: {line}");
+        }
+        assert!(!text_of(&download_header(&download, 36)).contains("left"), "time left goes first");
+    }
+
+    #[test]
+    fn a_download_monitor_is_square_and_shows_speed_and_progress() {
+        let download = downloading("org/repo/model-Q4_0");
+        // From where the header fits at all; the tiles' own floor is tested above.
+        for width in [40, 72, 110] {
+            let lines = download_lines(&download, width).lines;
+            for line in &lines {
+                assert!(text_of(line).width() <= width, "{width}: {:?} overruns", text_of(line));
+            }
+            // The lone Speed tile spans the pane.
+            let top = lines.iter().map(text_of).find(|l| l.starts_with("╭ Speed")).unwrap();
+            assert_eq!(top.width(), width, "{top}");
+        }
+        let text: Vec<String> = download_lines(&download, 80).lines.iter().map(text_of).collect();
+        assert!(text.iter().any(|l| l.contains("50.0 MB/s  avg 50.0 MB/s")), "{text:#?}");
+        assert!(text.iter().any(|l| l.ends_with("6.4 GB / 14.0 GB  45%")), "{text:#?}");
+    }
+
+    #[test]
+    fn a_finished_download_says_where_it_landed_and_has_no_live_speed() {
+        let mut download = downloading("org/repo/model-Q4_0");
+        download.downloaded_bytes = download.total_bytes;
+        download.status = ModelDownloadStatus::Downloaded("/models/model.gguf".into());
+        let text: Vec<String> = download_lines(&download, 80).lines.iter().map(text_of).collect();
+        assert!(text[0].starts_with("✓ Downloaded · org/repo/model-Q4_0"), "{}", text[0]);
+        assert!(!text[0].contains("left"));
+        assert!(text.iter().any(|l| l.contains("—  avg 50.0 MB/s")), "{text:#?}");
+        assert_eq!(text.last().unwrap(), "/models/model.gguf");
     }
 }

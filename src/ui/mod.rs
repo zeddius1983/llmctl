@@ -23,8 +23,8 @@ use ratatui::widgets::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, Confirm, Message, ModelDownload, ModelDownloadStatus, ModelSearch, Pane, Prompt, Screen,
-    Selector, SessionPane,
+    App, Confirm, Message, ModelDownloadStatus, ModelSearch, Pane, Prompt, Screen, Selector,
+    SessionPane,
 };
 use crate::domain::human_size;
 use crate::session::throughput::{Phase, format_rate};
@@ -1093,8 +1093,8 @@ fn wrap_hard(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// The column beside the jobs list: the selected session's Monitor, or a
-/// download's facts — a transfer has no server to monitor.
+/// The column beside the jobs list: the selected session's or download's
+/// Monitor.
 fn render_session_monitor(frame: &mut Frame, area: Rect, app: &App) {
     let (block, text) = if let Some(session) = app.selected_server_session() {
         let width = usize::from(area.width.saturating_sub(2));
@@ -1103,49 +1103,13 @@ fn render_session_monitor(frame: &mut Frame, area: Rect, app: &App) {
             monitor::monitor_lines(session, width, Instant::now()),
         )
     } else if let Some(download) = app.selected_model_download() {
-        (pane_block("Detail", false), download_detail_lines(download))
+        let width = usize::from(area.width.saturating_sub(2));
+        (download_pane_block(), monitor::download_lines(download, width))
     } else {
         frame.render_widget(session_pane_block(SessionPane::Monitor), area);
         return;
     };
     frame.render_widget(Paragraph::new(text).block(block).wrap(Wrap { trim: false }), area);
-}
-
-fn download_detail_lines(download: &ModelDownload) -> Text<'static> {
-    let (status, color, detail) = match &download.status {
-        ModelDownloadStatus::Downloading => ("Downloading", Color::Cyan, String::new()),
-        ModelDownloadStatus::Cancelling => (
-            "Cancelling",
-            Color::DarkGray,
-            "Waiting for the transfer worker to preserve its partial file.".into(),
-        ),
-        ModelDownloadStatus::Downloaded(path) => {
-            ("Downloaded", Color::Green, path.display().to_string())
-        }
-        ModelDownloadStatus::Cancelled => {
-            ("Cancelled", Color::DarkGray, "Press R to resume the partial download.".into())
-        }
-        ModelDownloadStatus::Interrupted => (
-            "Interrupted",
-            Color::DarkGray,
-            "The previous llmctl process stopped. Press R to resume the partial download.".into(),
-        ),
-        ModelDownloadStatus::Failed(error) => ("Failed", Color::Red, error.clone()),
-    };
-    Text::from(vec![
-        Line::from(download.model.clone().bold().fg(ACCENT)),
-        Line::raw(""),
-        Line::from(vec![
-            Span::styled("Status: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(status.to_string(), Style::default().fg(color)),
-        ]),
-        kv(
-            "Progress",
-            &download_progress(download.downloaded_bytes, download.total_bytes, download.percent()),
-        ),
-        Line::raw(""),
-        Line::from(detail),
-    ])
 }
 
 /// The log-tail screen for a session.
@@ -1484,6 +1448,15 @@ fn session_pane_block(showing: SessionPane) -> Block<'static> {
             Span::styled("│", Style::default().fg(Color::DarkGray)),
             view("Log", SessionPane::Log),
         ]))
+}
+
+/// A download's Monitor has no Log beside it: a transfer writes none.
+fn download_pane_block() -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(" Monitor ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
 }
 
 /// A "key: value" line where the key is dimmed.

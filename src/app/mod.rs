@@ -1491,6 +1491,7 @@ impl App {
             status: ModelDownloadStatus::Downloading,
             source: DownloadSource::Hub(Box::new(remote.clone())),
             cancelled: cancelled.clone(),
+            rate: Default::default(),
         });
         self.reveal_latest_download();
         self.downloads.spawn(id, DownloadSource::Hub(Box::new(remote)), cancelled);
@@ -1536,6 +1537,7 @@ impl App {
             status: ModelDownloadStatus::Downloading,
             source: source.clone(),
             cancelled: cancelled.clone(),
+            rate: Default::default(),
         });
         self.reveal_latest_download();
         self.downloads.spawn(id, source, cancelled);

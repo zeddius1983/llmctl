@@ -1086,7 +1086,7 @@ and the session list should stay visible.
 **Decision:** The column beside the list becomes a **Monitor**. `l`/`→` still
 swaps it for the log tail. The pane is titled ` Monitor │ Log ` with the view on
 screen highlighted, so the key reads as a switch between two named views. A
-download keeps its facts there.
+download gets a Monitor of its own (see *Downloads* below).
 
 *Layout.* Tiles are boxed, with the title in the border, so the pane reads as
 panels rather than loose text. One header line, as `strata monitor` heads its view: `● Running ·
@@ -1184,6 +1184,26 @@ revisits it:
 - Strix Halo's `gpu_metrics` v3.0 DRAM read/write counters read about 52 GB/s
   against a `llama-bench` decode moving about 150 GB/s of weights. They cover
   the whole SoC, and as 16-bit MB/s fields cannot pass 65.5 GB/s.
+
+*Downloads (2026-12-01).* A selected download gets a Monitor of its own,
+titled ` Monitor ` alone since a transfer has no log. The header has the
+session's shape: `⇩ Downloading 46% · <repo/file> · 3m 12s left`, in the
+glyphs and colours the list uses for the same states. A narrow pane sheds the
+time left first, then truncates the name from the left, keeping the file and
+quantization. Below it, one full-width Speed tile (current speed and the
+average over time spent downloading) and a `Downloaded` bar; a finished,
+cancelled or failed transfer then says where it landed, how to resume it, or
+why it failed.
+
+- Unlike a session's per-request rates, transfer speed is a flow, so
+  `downloads::TransferRate` samples it on the 250 ms poll over fixed one-second
+  windows, 240 deep. A stalled transfer then reads as zero rather than its last
+  figure. Time paused (cancelled, interrupted, waiting for `R`) is not counted.
+  The displayed speed averages the last three windows; the time left uses the
+  last ten, so it does not jump with each stall.
+- The Hub downloader reported progress only every 8 MB, which on a slow link is
+  one report per several seconds — a chart of zeros and spikes. It now also
+  reports every 250 ms (`hf::PROGRESS_PERIOD`).
 
 **Consequences:** No new dependencies, endpoints, or launch flags. llama.cpp's
 `/slots` (serving state) is a follow-up. Request statistics drawn from the same

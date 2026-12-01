@@ -12,7 +12,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -22,6 +22,10 @@ const API: &str = "https://huggingface.co/api/models";
 /// Report progress at most every 8 MB: often enough to look live, rarely enough
 /// not to flood the UI channel.
 const PROGRESS_INTERVAL: u64 = 8 * 1024 * 1024;
+/// ...or after this long, whichever comes first. A slow link can take many
+/// seconds per 8 MB, and the Monitor measures speed over one-second windows:
+/// without this its chart reads as long stalls broken by spikes.
+const PROGRESS_PERIOD: Duration = Duration::from_millis(250);
 const DOWNLOAD_ATTEMPTS: u32 = 5;
 const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
 const API_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -252,6 +256,7 @@ fn download_attempt(
     let mut reader = response.into_reader();
     let mut downloaded = if resumed { existing } else { 0 };
     let mut reported = downloaded;
+    let mut reported_at = Instant::now();
     let mut buffer = [0_u8; 256 * 1024];
     loop {
         if cancelled.load(Ordering::Relaxed) {
@@ -273,9 +278,12 @@ fn download_attempt(
             .context("writing Hugging Face download")
             .map_err(AttemptError::Fatal)?;
         downloaded = downloaded.saturating_add(read as u64);
-        if downloaded.saturating_sub(reported) >= PROGRESS_INTERVAL {
+        if downloaded.saturating_sub(reported) >= PROGRESS_INTERVAL
+            || reported_at.elapsed() >= PROGRESS_PERIOD
+        {
             progress(downloaded.min(expected_bytes), expected_bytes);
             reported = downloaded;
+            reported_at = Instant::now();
         }
     }
     output.flush().context("flushing Hugging Face download").map_err(AttemptError::Fatal)?;

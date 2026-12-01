@@ -73,6 +73,8 @@ and watch them from a built-in session manager.
   a `/health` probe promotes Downloading → Starting → Running. Stop (`x`),
   kill (`K`), restart (`R`), copy endpoint (`c`), and tail the log — `l` beside
   the list, `L` full screen.
+  A selected download shows its progress bar, a live speed chart, and the
+  time left.
 
 ## Requirements
 
