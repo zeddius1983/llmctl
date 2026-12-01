@@ -693,7 +693,8 @@ impl RuntimeBackend for LlamaCppBackend {
             if let Some(opt) = ctx.options.iter().find(|o| o.spec.key == key && o.value != DEFAULT)
             {
                 argv.push(if key == "device" { "--device".into() } else { "-ngl".into() });
-                argv.push(opt.value.clone());
+                // llama-bench shares llama-server's `none` for the CPU device.
+                argv.push(SCHEMA.cli_value(key, &opt.value));
             }
         }
         Some(argv)
@@ -1908,6 +1909,26 @@ mod tests {
         let on = std::collections::BTreeMap::from([("mmap".to_string(), "on".to_string())]);
         assert_eq!(backend.legacy_value("load-mode", &on), None);
         assert_eq!(backend.legacy_value("ctx-size", &stored), None);
+    }
+
+    /// llama-bench rejects `--device CPU`; it takes the same `none` as the server.
+    #[test]
+    fn benchmarking_the_cpu_device_passes_none() {
+        let mut backend = test_backend();
+        backend.runtime.bench_path = Some(PathBuf::from("/bin/llama-bench"));
+        let model = test_model();
+        let options: Vec<OptionItem> = [("device", CPU_DEVICE), ("gpu-layers", "999")]
+            .into_iter()
+            .map(|(key, value)| OptionItem {
+                spec: SCHEMA.spec(key).unwrap(),
+                value: value.into(),
+                default: DEFAULT.into(),
+                range: None,
+            })
+            .collect();
+        let ctx = LaunchContext::new("/bin/llama-server", &model, &options).unwrap();
+        let argv = backend.bench_argv(&ctx).unwrap();
+        assert_eq!(argv[3..], ["--device", "none", "-ngl", "999"]);
     }
 
     /// `-ngl 0` keeps every layer on the CPU, so the accelerator `--device`
