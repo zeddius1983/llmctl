@@ -1281,9 +1281,13 @@ fn render_request_list(frame: &mut Frame, area: Rect, app: &App) {
     let mut state = ListState::default();
     state.select(selected);
     let title = format!("Requests ({})", rows.len());
+    // The marker's two columns are kept whether or not a request is selected,
+    // which is what `row_width` assumed: otherwise the rows fall two short of
+    // the border while the cursor is elsewhere.
     let list = List::new(items)
         .block(pane_block(&title, selected.is_some()))
         .highlight_style(Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))
+        .highlight_spacing(ratatui::widgets::HighlightSpacing::Always)
         .highlight_symbol("▌ ");
     frame.render_stateful_widget(list, area, &mut state);
 }
