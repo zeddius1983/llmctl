@@ -119,6 +119,24 @@ pub struct Assembler {
     /// OpenAI responses: which tool call each function-call output item is,
     /// by `output_index`, so its argument deltas join the right one.
     response_calls: std::collections::HashMap<u64, usize>,
+    /// An error the server reported in the body rather than the status: in a
+    /// streamed chunk (llama.cpp), or as the whole of a `200` reply
+    /// (FastFlowLM's `{"error":"Failed to load … model!"}`).
+    error: Option<String>,
+}
+
+/// The message in an `error` member — an object with a `message`, or a bare
+/// string — or `None` if the body carries no error.
+pub fn error_message(body: &Value) -> Option<String> {
+    let error = body.get("error").filter(|e| !e.is_null())?;
+    Some(
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| error.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| error.to_string()),
+    )
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -129,6 +147,11 @@ enum Block {
 }
 
 impl Assembler {
+    /// The error the server reported in the reply's body, if it did.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn into_reply(self) -> Reply {
         self.reply
     }
@@ -150,6 +173,9 @@ impl Assembler {
 
     /// One server-sent event's `data` object.
     pub fn feed_chunk(&mut self, chunk: &Value) {
+        if let Some(message) = error_message(chunk) {
+            self.error.get_or_insert(message);
+        }
         self.usage(chunk);
         if let Some(choice) = chunk.get("choices").and_then(|c| c.get(0)) {
             if let Some(delta) = choice.get("delta") {
@@ -301,6 +327,9 @@ impl Assembler {
 
     /// A complete, non-streamed response body.
     pub fn feed_whole(&mut self, body: &Value) {
+        if let Some(message) = error_message(body) {
+            self.error.get_or_insert(message);
+        }
         self.usage(body);
         if let Some(choice) = body.get("choices").and_then(|c| c.get(0)) {
             if let Some(message) = choice.get("message") {
@@ -588,6 +617,23 @@ mod tests {
         .into_reply();
         assert_eq!(reply.content, "ok");
         assert_eq!(reply.tool_calls, [ToolCall { name: "ls".into(), arguments: "{}".into() }]);
+    }
+
+    /// Regression: FastFlowLM answers a model it cannot load with `200` and
+    /// `{"error": …}`, which read as a successful empty reply.
+    #[test]
+    fn an_error_in_the_body_is_an_error_whatever_the_status() {
+        let mut whole = Assembler::default();
+        whole.feed_whole(&json!({"error":"Failed to load model-faker model!"}));
+        assert_eq!(whole.error(), Some("Failed to load model-faker model!"));
+
+        let mut streamed = Assembler::default();
+        streamed.feed_chunk(&json!({"error":{"code":500,"message":"context overflow"}}));
+        assert_eq!(streamed.error(), Some("context overflow"));
+
+        let mut fine = Assembler::default();
+        fine.feed_whole(&json!({"choices":[{"message":{"content":"ok"}}],"error":null}));
+        assert_eq!(fine.error(), None);
     }
 
     #[test]

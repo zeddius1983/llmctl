@@ -812,11 +812,8 @@ impl Recorder {
             match serde_json::from_slice::<Value>(&self.whole) {
                 Ok(body) if status < 400 => self.assembler.feed_whole(&body),
                 Ok(body) => {
-                    let message = body
-                        .get("error")
-                        .and_then(|e| e.get("message").or(Some(e)))
-                        .and_then(|m| m.as_str().map(str::to_string))
-                        .unwrap_or_else(|| body.to_string());
+                    let message =
+                        transcript::error_message(&body).unwrap_or_else(|| body.to_string());
                     error.get_or_insert(message);
                 }
                 Err(_) if status >= 400 => {
@@ -825,6 +822,10 @@ impl Recorder {
                 }
                 Err(_) => {}
             }
+        }
+        // A server may report a failure in the body of a 200, or mid-stream.
+        if let Some(message) = self.assembler.error() {
+            error.get_or_insert_with(|| message.to_string());
         }
         let reply: Reply = self.assembler.into_reply();
         transcript.write(&Event::Reply {
