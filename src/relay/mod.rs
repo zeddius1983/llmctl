@@ -20,7 +20,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -166,16 +166,63 @@ pub fn run(args: &[String]) -> Result<()> {
 
     let transcript = Arc::new(Transcript::new(args.transcript.clone()));
     let ids = Arc::new(AtomicU64::new(0));
+    let clients = Arc::new(AtomicUsize::new(0));
     for client in listener.incoming() {
-        let Ok(client) = client else { continue };
+        let Ok(mut client) = client else { continue };
+        // A slot is taken before the worker exists and given back when it
+        // ends, however it ends.
+        let Some(slot) = ClientSlot::take(&clients) else {
+            refuse(&mut client, "503 Service Unavailable", "llmctl relay: too many connections");
+            continue;
+        };
         let transcript = Arc::clone(&transcript);
         let ids = Arc::clone(&ids);
         let upstream = args.upstream;
-        std::thread::spawn(move || {
+        let worker = std::thread::Builder::new().stack_size(WORKER_STACK).spawn(move || {
+            let _slot = slot;
             let _ = serve(client, upstream, &transcript, &ids);
         });
+        // Out of threads: this connection is dropped (and its slot with it),
+        // the listener carries on.
+        if let Err(error) = worker {
+            eprintln!("llmctl relay: cannot start a worker: {error}");
+        }
     }
     Ok(())
+}
+
+/// Connections served at once. Far beyond what a local model serves in
+/// parallel; past it a client is told so, rather than a thread per idle socket
+/// eating the relay.
+const MAX_CLIENTS: usize = 128;
+
+/// How long a client may sit without sending, between requests or inside one,
+/// and how long a write may wait on a client that stopped reading.
+const CLIENT_IDLE: Duration = Duration::from_secs(60);
+const CLIENT_WRITE: Duration = Duration::from_secs(120);
+
+/// Each worker's stack. Its buffers are on the heap; the deepest it goes is
+/// `serde_json`, which stops at 128 levels.
+const WORKER_STACK: usize = 512 * 1024;
+
+/// One of the [`MAX_CLIENTS`] connection slots, given back on drop.
+struct ClientSlot(Arc<AtomicUsize>);
+
+impl ClientSlot {
+    fn take(clients: &Arc<AtomicUsize>) -> Option<Self> {
+        let taken = clients.fetch_add(1, Ordering::AcqRel);
+        if taken >= MAX_CLIENTS {
+            clients.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(Arc::clone(clients)))
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Follows the server a relay fronts, so the relay leaves when it does.
@@ -517,15 +564,37 @@ fn hang_up_watch(client: &TcpStream, server: &TcpStream) -> Option<Arc<HangUp>> 
     let server = server.try_clone().ok()?;
     let state = Arc::new(HangUp::default());
     let shared = Arc::clone(&state);
-    std::thread::spawn(move || {
+    // Without one (out of threads), the request still runs; it just cannot
+    // be cut short by the client leaving.
+    let spawned = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
         let mut byte = [0u8; 1];
-        let closed = matches!(client.peek(&mut byte), Ok(0) | Err(_));
-        if closed && !shared.replied.load(Ordering::Acquire) {
-            shared.cancelled.store(true, Ordering::Release);
-            let _ = server.shutdown(std::net::Shutdown::Both);
+        loop {
+            // The client socket's read timeout wakes this now and then, which
+            // is when it notices the reply is over and it can go.
+            let closed = match client.peek(&mut byte) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if shared.replied.load(Ordering::Acquire) {
+                        return;
+                    }
+                    continue;
+                }
+                Err(_) => true,
+            };
+            if closed && !shared.replied.load(Ordering::Acquire) {
+                shared.cancelled.store(true, Ordering::Release);
+                let _ = server.shutdown(std::net::Shutdown::Both);
+            }
+            return;
         }
     });
-    Some(state)
+    spawned.ok().map(|_| state)
 }
 
 /// What a [`hang_up_watch`] and the request it guards tell each other.
@@ -544,6 +613,10 @@ fn relay_requests(
     ids: &AtomicU64,
 ) -> Result<()> {
     let _ = client.set_nodelay(true);
+    // A client that connects and goes quiet, or stops reading a reply, is
+    // let go rather than holding a worker for good.
+    client.set_read_timeout(Some(CLIENT_IDLE))?;
+    client.set_write_timeout(Some(CLIENT_WRITE))?;
     let mut reader = BufReader::new(client.try_clone()?);
     let mut writer = client;
     while let Some(head) = read_head(&mut reader)? {
@@ -1034,6 +1107,20 @@ mod tests {
         open_private(&old).unwrap();
         assert_eq!(mode(&old), 0o600);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression: every connection got an unbounded thread, so idle
+    /// connections could exhaust them, and a failed spawn killed the relay.
+    #[test]
+    fn connection_slots_are_bounded_and_given_back() {
+        let clients = Arc::new(AtomicUsize::new(0));
+        let slots: Vec<ClientSlot> =
+            (0..MAX_CLIENTS).map(|_| ClientSlot::take(&clients).unwrap()).collect();
+        assert!(ClientSlot::take(&clients).is_none(), "one past the limit is refused");
+        assert_eq!(clients.load(Ordering::Acquire), MAX_CLIENTS, "and not counted");
+        drop(slots);
+        assert_eq!(clients.load(Ordering::Acquire), 0);
+        assert!(ClientSlot::take(&clients).is_some());
     }
 
     #[test]

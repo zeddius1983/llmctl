@@ -1270,7 +1270,10 @@ a recording relay in front of the server.
   rather than read: the relay may face a network, and must not be the weak
   point that takes the endpoint down. Every line read is bounded as it is
   read, not after it ends: a request head to 64 KiB in all, a chunk-size or
-  trailer line to 4 KiB.
+  trailer line to 4 KiB. At most 128 clients are served at once (one more gets a
+  503 without a thread), a client quiet for 60 s or not reading a reply for
+  120 s is let go, and a worker that cannot be started drops its connection
+  rather than the relay.
 - *Cancellation.* While the relay waits on the server — a non-streamed reply
   or a long prefill writes nothing for a while — a thread peeks at the client
   socket (`MSG_PEEK`, so a keep-alive client's next request is not consumed).
