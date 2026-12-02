@@ -1294,7 +1294,10 @@ a recording relay in front of the server.
     nothing to follow; one timeline also suits an agent using two models. Each
     row: status glyph, time, model, the last thing the client said (user
     message, tool result, or prompt), and duration — or the status code on
-    failure. Recording sessions are marked `⏺` in the session list.
+    failure. A recording session that is running shows `◉` in place of `●`
+    (`◉ Running · recording` in the Monitor header); other states keep their
+    own glyphs, since there the server is not serving. A separate marker column
+    was tried first and dropped: it cost two columns on every row.
   - *Order and the cursor.* The shared selection runs Sessions, Downloads, then
     Requests. Requests come last because new ones arrive at the top of their
     list, and anything ordered after them would shift under the cursor; the

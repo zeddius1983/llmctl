@@ -205,7 +205,8 @@ Machine-wide figures (GPU, VRAM, RAM) are left to `nvtop` and `btop`.
 Set a profile's `debug` option to `on` and the session records every
 generation request — OpenAI chat and text completions, llama.cpp's
 `/completion`, Anthropic `/v1/messages`, and OpenAI `/v1/responses` — with the
-reply the model gave. Such sessions are marked `⏺` in the list, and a
+reply the model gave. Such a session shows `◉` instead of `●` while it runs (`◉ Running · recording` in
+the Monitor), and a
 **Requests** pane appears below Downloads: every recorded request across all
 sessions, running or stopped, newest first — status (`▶` generating, `✓` done,
 `✖` failed or cancelled), time, model, the last thing the client said, and how

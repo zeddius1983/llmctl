@@ -300,10 +300,16 @@ fn status(session: &Session, now: Instant) -> Span<'static> {
             },
             Style::default().fg(Color::Cyan).bold(),
         ),
-        Some(Activity::Idle) | None => Span::styled(
-            format!("{} {}", session.status.glyph(), session.status_label()),
-            Style::default().fg(status_color(session.status)),
-        ),
+        Some(Activity::Idle) | None => {
+            let recording = match (session.status, &session.debug) {
+                (SessionStatus::Running, Some(_)) => " · recording",
+                _ => "",
+            };
+            Span::styled(
+                format!("{} {}{recording}", session.glyph(), session.status_label()),
+                Style::default().fg(status_color(session.status)),
+            )
+        }
     }
 }
 

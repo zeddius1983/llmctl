@@ -159,6 +159,17 @@ impl Session {
         now_unix().checked_sub(self.record.started_unix)
     }
 
+    /// The status glyph for this session: `◉` for one that is serving and
+    /// recording its requests (the `debug` option), the status's own otherwise.
+    /// Only Running changes: in every other state the server is not serving, and
+    /// what matters is that.
+    pub fn glyph(&self) -> &'static str {
+        match self.status {
+            SessionStatus::Running if self.debug.is_some() => "◉",
+            status => status.glyph(),
+        }
+    }
+
     pub fn status_label(&self) -> String {
         session_status_label(self.status, self.download_percent)
     }
@@ -1160,6 +1171,24 @@ mod tests {
         set_port_arg(&mut argv, 41234);
         set_arg(&mut argv, "--host", "127.0.0.1");
         assert_eq!(argv, ["s", "--host", "127.0.0.1", "--port", "41234"]);
+    }
+
+    /// A recording session that is serving says so in its glyph; in any other
+    /// state the glyph is the status's own.
+    #[test]
+    fn a_recording_session_is_marked_only_while_it_serves() {
+        let json = r#"{"id":"1","name":"n","runtime":"llama.cpp","model":"m",
+            "model_path":"/m.gguf","profile":"p","pid":7,"host":"127.0.0.1","port":8000,
+            "command":["llama-server"],"log_file":"/l","started_unix":0}"#;
+        let record: SessionRecord = serde_json::from_str(json).unwrap();
+        let mut session = Session::new(record, SessionStatus::Running);
+        assert_eq!(session.glyph(), "●");
+        session.debug = Some(debug::DebugLog::default());
+        assert_eq!(session.glyph(), "◉");
+        for status in [SessionStatus::Starting, SessionStatus::Stopped, SessionStatus::Crashed] {
+            session.status = status;
+            assert_eq!(session.glyph(), status.glyph());
+        }
     }
 
     #[test]

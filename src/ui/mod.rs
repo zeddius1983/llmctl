@@ -35,9 +35,6 @@ mod monitor;
 
 const ACCENT: Color = Color::Yellow;
 
-/// Beside a session that records its requests (the `debug` option).
-const RECORDING: &str = "⏺";
-
 // Nerd-font glyphs (Yazi-style), written as escapes so the codepoints survive
 // in source regardless of editor/transport. Require a Nerd Font in the terminal.
 const ICON_RUNTIME: &str = "\u{f085}"; // cogs
@@ -848,20 +845,11 @@ fn session_row(
     name_width: usize,
     columns: &[Column],
     now: Instant,
-    marks: bool,
 ) -> Line<'static> {
     let mut spans = vec![Span::styled(
-        format!("{} ", session.status.glyph()),
+        format!("{} ", session.glyph()),
         Style::default().fg(status_color(session.status)),
     )];
-    // While any session records, each row reserves a cell for the mark, so
-    // the names still line up.
-    if marks {
-        spans.push(match session.debug {
-            Some(_) => Span::styled(format!("{RECORDING} "), Style::default().fg(Color::Red)),
-            None => Span::raw("  "),
-        });
-    }
     spans.push(Span::raw(pad_right(&truncate_right(&session.record.name, name_width), name_width)));
     for column in columns {
         let live = match column {
@@ -964,8 +952,6 @@ fn session_items(
     let selected_row = selected
         .and_then(|index| rows.iter().position(|row| *row == SessionListRow::Session(index)));
     let longest = sessions.iter().map(|session| session.record.name.width()).max().unwrap_or(0);
-    let marks = sessions.iter().any(|session| session.debug.is_some());
-    let width = if marks { width.saturating_sub(2) } else { width };
     let (name_width, columns) = row_plan(width, longest);
     let indent = " ".repeat(SESSION_INDENT);
     let now = Instant::now();
@@ -978,8 +964,7 @@ fn session_items(
             ))),
             SessionListRow::Session(index) => {
                 let mut spans = vec![Span::raw(indent.clone())];
-                spans
-                    .extend(session_row(&sessions[*index], name_width, &columns, now, marks).spans);
+                spans.extend(session_row(&sessions[*index], name_width, &columns, now).spans);
                 ListItem::new(Line::from(spans))
             }
         })
@@ -2250,7 +2235,7 @@ mod tests {
         sessions
             .iter()
             .map(|session| {
-                super::session_row(session, name_width, &columns, std::time::Instant::now(), false)
+                super::session_row(session, name_width, &columns, std::time::Instant::now())
                     .spans
                     .iter()
                     .map(|span| span.content.to_string())
