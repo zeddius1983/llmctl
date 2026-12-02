@@ -1264,7 +1264,11 @@ a recording relay in front of the server.
   response. Bytes are written to the client as they arrive (streaming is not
   delayed) and decoded from a copy: chunked encoding, then SSE `data:` lines.
   A client `Expect: 100-continue` is answered by the relay. An unreachable
-  server is a 502, which the health probe reads as still loading.
+  server is a 502, which the health probe reads as still loading. A request
+  body is read into memory as it arrives, never sized from the client's
+  `Content-Length`, and one over 128 MiB (declared or chunked) is answered 413
+  rather than read: the relay may face a network, and must not be the weak
+  point that takes the endpoint down.
 - *Cancellation.* While the relay waits on the server — a non-streamed reply
   or a long prefill writes nothing for a while — a thread peeks at the client
   socket (`MSG_PEEK`, so a keep-alive client's next request is not consumed).

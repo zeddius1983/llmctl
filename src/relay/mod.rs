@@ -321,14 +321,43 @@ fn read_head(reader: &mut impl BufRead) -> io::Result<Option<Head>> {
 }
 
 /// Read a request body, decoding chunked transfer encoding.
-fn read_body(reader: &mut impl BufRead, head: &Head) -> io::Result<Vec<u8>> {
+/// Largest request body the relay accepts. Generous — a request with a few
+/// base64 images runs to tens of megabytes — but bounded, because the length
+/// comes from the client.
+const BODY_LIMIT: u64 = 128 * 1024 * 1024;
+
+/// Why a request body could not be read.
+#[derive(Debug)]
+enum BodyError {
+    /// Over [`BODY_LIMIT`]; answered with a 413 rather than read.
+    TooLarge,
+    Io(io::Error),
+}
+
+impl From<io::Error> for BodyError {
+    fn from(error: io::Error) -> Self {
+        BodyError::Io(error)
+    }
+}
+
+/// The length a request declares, if it declares one.
+fn declared_length(head: &Head) -> Option<u64> {
+    head.header("content-length").and_then(|v| v.trim().parse().ok())
+}
+
+/// Read a request body, decoding chunked transfer encoding.
+///
+/// Memory grows with the bytes that actually arrive, never with what the
+/// client claims is coming: a request declaring an exabyte and sending
+/// nothing must cost nothing, and one past [`BODY_LIMIT`] is refused.
+fn read_body(reader: &mut impl BufRead, head: &Head) -> Result<Vec<u8>, BodyError> {
+    let mut body = Vec::new();
     if head.has_token("transfer-encoding", "chunked") {
-        let mut body = Vec::new();
         loop {
             let mut line = String::new();
             reader.read_line(&mut line)?;
             let size = line.trim().split(';').next().unwrap_or_default();
-            let size = usize::from_str_radix(size.trim(), 16)
+            let size = u64::from_str_radix(size.trim(), 16)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
             if size == 0 {
                 // Trailers, up to the blank line.
@@ -339,17 +368,41 @@ fn read_body(reader: &mut impl BufRead, head: &Head) -> io::Result<Vec<u8>> {
                     }
                 }
             }
-            let start = body.len();
-            body.resize(start + size, 0);
-            reader.read_exact(&mut body[start..])?;
+            if body.len() as u64 + size > BODY_LIMIT {
+                return Err(BodyError::TooLarge);
+            }
+            read_exactly(reader, size, &mut body)?;
             line.clear();
             reader.read_line(&mut line)?;
         }
     }
-    let length: usize = head.header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
+    let length = declared_length(head).unwrap_or(0);
+    if length > BODY_LIMIT {
+        return Err(BodyError::TooLarge);
+    }
+    read_exactly(reader, length, &mut body)?;
     Ok(body)
+}
+
+/// Append exactly `length` more bytes to `body`, growing it as they arrive.
+fn read_exactly(reader: &mut impl BufRead, length: u64, body: &mut Vec<u8>) -> io::Result<()> {
+    let read = reader.take(length).read_to_end(body)?;
+    if (read as u64) < length {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated body"));
+    }
+    Ok(())
+}
+
+/// Answer the client with an error of the relay's own and end the connection.
+fn refuse(writer: &mut impl Write, status: &str, message: &str) {
+    let _ = writer.write_all(
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{message}",
+            message.len()
+        )
+        .as_bytes(),
+    );
 }
 
 /// Headers that describe one hop rather than the message, and so are not
@@ -446,10 +499,22 @@ fn relay_requests(
         let mut parts = head.start.split_whitespace();
         let method = parts.next().unwrap_or_default().to_string();
         let path = parts.next().unwrap_or_default().to_string();
+        let too_large = "llmctl relay: the request body is over 128 MiB";
+        if declared_length(&head).is_some_and(|length| length > BODY_LIMIT) {
+            refuse(&mut writer, "413 Payload Too Large", too_large);
+            return Ok(());
+        }
         if head.has_token("expect", "100-continue") {
             writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         }
-        let body = read_body(&mut reader, &head)?;
+        let body = match read_body(&mut reader, &head) {
+            Ok(body) => body,
+            Err(BodyError::TooLarge) => {
+                refuse(&mut writer, "413 Payload Too Large", too_large);
+                return Ok(());
+            }
+            Err(BodyError::Io(error)) => return Err(error.into()),
+        };
 
         let recording = transcript::records(&method, &path).then(|| {
             let id = format!("{}-{}", std::process::id(), ids.fetch_add(1, Ordering::Relaxed) + 1);
@@ -471,14 +536,7 @@ fn relay_requests(
             Ok(server) => server,
             Err(error) => {
                 let message = format!("llmctl relay: the server is not reachable: {error}");
-                let _ = writer.write_all(
-                    format!(
-                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n{message}",
-                        message.len()
-                    )
-                    .as_bytes(),
-                );
+                refuse(&mut writer, "502 Bad Gateway", &message);
                 if let Some(recorder) = recording {
                     recorder.finish(transcript, Some(message), Some(502));
                 }
@@ -814,6 +872,41 @@ mod tests {
         let Event::Reply { status: 499, error: Some(error), .. } = last else { panic!("{last:?}") };
         assert!(error.contains("disconnected"), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression: the declared length was allocated up front, so a tiny
+    /// request claiming an enormous body aborted the relay.
+    #[test]
+    fn an_oversized_body_is_refused_without_allocating_it() {
+        let head = Head::parse("POST / HTTP/1.1\r\nContent-Length: 4611686018427387904").unwrap();
+        let mut reader = BufReader::new(&b""[..]);
+        assert!(matches!(read_body(&mut reader, &head), Err(BodyError::TooLarge)));
+
+        let head = Head::parse("POST / HTTP/1.1\r\nTransfer-Encoding: chunked").unwrap();
+        let mut reader = BufReader::new(&b"fffffffffffff\r\n"[..]);
+        assert!(matches!(read_body(&mut reader, &head), Err(BodyError::TooLarge)));
+
+        // A body that stops short of its length is an error, not a hang or a
+        // zero-padded buffer.
+        let head = Head::parse("POST / HTTP/1.1\r\nContent-Length: 10").unwrap();
+        let mut reader = BufReader::new(&b"abc"[..]);
+        assert!(matches!(read_body(&mut reader, &head), Err(BodyError::Io(_))));
+
+        // Over the socket: answered 413, and the relay is still there to say so.
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = front.local_addr().unwrap().port();
+        let client = std::thread::spawn(move || {
+            let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            conn.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 4611686018427387904\r\n\r\n")
+                .unwrap();
+            let mut received = String::new();
+            conn.read_to_string(&mut received).unwrap();
+            received
+        });
+        let (conn, _) = front.accept().unwrap();
+        let transcript = Transcript::new(std::env::temp_dir().join("llmctl-relay-413.jsonl"));
+        serve(conn, 1, &transcript, &AtomicU64::new(0)).unwrap();
+        assert!(client.join().unwrap().starts_with("HTTP/1.1 413 Payload Too Large"));
     }
 
     #[test]

@@ -116,6 +116,9 @@ pub struct Assembler {
     /// What the last Anthropic content block was, so its deltas land in the
     /// right place.
     block: Block,
+    /// OpenAI responses: which tool call each function-call output item is,
+    /// by `output_index`, so its argument deltas join the right one.
+    response_calls: std::collections::HashMap<u64, usize>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -219,6 +222,44 @@ impl Assembler {
                     self.reply.finish = Some(stop.to_string());
                 }
             }
+            Some("response.output_item.added") => {
+                let item = chunk.get("item");
+                if item.and_then(|i| i.get("type")).and_then(Value::as_str) == Some("function_call")
+                {
+                    let field = |key| {
+                        item.and_then(|i| i.get(key))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    let index = chunk.get("output_index").and_then(Value::as_u64).unwrap_or(0);
+                    self.response_calls.insert(index, self.reply.tool_calls.len());
+                    self.reply
+                        .tool_calls
+                        .push(ToolCall { name: field("name"), arguments: field("arguments") });
+                }
+            }
+            Some("response.function_call_arguments.delta") => {
+                let index = chunk.get("output_index").and_then(Value::as_u64).unwrap_or(0);
+                let delta = chunk.get("delta").and_then(Value::as_str).unwrap_or_default();
+                if let Some(call) =
+                    self.response_calls.get(&index).and_then(|i| self.reply.tool_calls.get_mut(*i))
+                {
+                    call.arguments.push_str(delta);
+                }
+            }
+            Some("response.function_call_arguments.done") => {
+                // The whole arguments, which settle any delta that went astray.
+                let index = chunk.get("output_index").and_then(Value::as_u64).unwrap_or(0);
+                if let Some(arguments) = chunk.get("arguments").and_then(Value::as_str)
+                    && let Some(call) = self
+                        .response_calls
+                        .get(&index)
+                        .and_then(|i| self.reply.tool_calls.get_mut(*i))
+                {
+                    call.arguments = arguments.to_string();
+                }
+            }
             Some(kind) if kind.starts_with("response.") && kind.ends_with(".delta") => {
                 let text = chunk.get("delta").and_then(Value::as_str).unwrap_or_default();
                 if kind.contains("reasoning") {
@@ -228,8 +269,22 @@ impl Assembler {
                 }
             }
             Some("response.completed") => {
-                if let Some(response) = chunk.get("response") {
-                    self.usage(response);
+                let Some(response) = chunk.get("response") else { return };
+                self.usage(response);
+                // The final response holds every output item. Whatever the
+                // stream did not already deliver — a server that skips the
+                // item events — is taken from it, and nothing twice.
+                let mut whole = Assembler::default();
+                whole.feed_whole(response);
+                let whole = whole.into_reply();
+                if self.reply.tool_calls.is_empty() {
+                    self.reply.tool_calls = whole.tool_calls;
+                }
+                if self.reply.content.is_empty() {
+                    self.say(&whole.content);
+                }
+                if self.reply.reasoning.is_empty() {
+                    self.reason(&whole.reasoning);
                 }
             }
             _ => {
@@ -499,6 +554,40 @@ mod tests {
         assert_eq!(reply.tool_calls, [ToolCall { name: "ls".into(), arguments: "{}".into() }]);
         assert_eq!(reply.finish.as_deref(), Some("tool_use"));
         assert_eq!((reply.prompt_tokens, reply.completion_tokens), (Some(20), Some(5)));
+    }
+
+    /// Regression: a streamed `/v1/responses` tool call was dropped, leaving a
+    /// tool-only reply looking empty.
+    #[test]
+    fn a_streamed_responses_tool_call_is_kept() {
+        let reply = stream(&[
+            json!({"type":"response.output_item.added","output_index":0,
+                   "item":{"type":"function_call","name":"get_weather","arguments":""}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,
+                   "delta":"{\"city\":"}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,
+                   "delta":"\"Paris\"}"}),
+            json!({"type":"response.function_call_arguments.done","output_index":0,
+                   "arguments":"{\"city\":\"Paris\"}"}),
+            json!({"type":"response.completed","response":{"output":[
+                {"type":"function_call","name":"get_weather","arguments":"{\"city\":\"Paris\"}"}],
+                "usage":{"input_tokens":12,"output_tokens":7}}}),
+        ])
+        .into_reply();
+        assert_eq!(
+            reply.tool_calls,
+            [ToolCall { name: "get_weather".into(), arguments: r#"{"city":"Paris"}"#.into() }],
+            "once, not again from the completed response"
+        );
+        assert_eq!((reply.prompt_tokens, reply.completion_tokens), (Some(12), Some(7)));
+
+        // A stream with only the final event still yields the call and text.
+        let reply = stream(&[json!({"type":"response.completed","response":{"output":[
+            {"type":"message","content":[{"type":"output_text","text":"ok"}]},
+            {"type":"function_call","name":"ls","arguments":"{}"}]}})])
+        .into_reply();
+        assert_eq!(reply.content, "ok");
+        assert_eq!(reply.tool_calls, [ToolCall { name: "ls".into(), arguments: "{}".into() }]);
     }
 
     #[test]
