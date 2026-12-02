@@ -94,6 +94,14 @@ pane under the mouse pointer, commits FastFlowLM model updates atomically, and
 fixes `llama-cli` chat on current llama.cpp. See
 [release notes](release-notes-v0.5.2.md).
 
+**v0.6.0 — the Debug view: requests as conversations** — an opt-in per-profile
+`debug` option records every generation request a session serves through a
+detached `llmctl relay` on the public port, the server moved to a private
+loopback port (ADR-022). A Requests pane lists them across sessions, newest
+first, and shows the selected one as a conversation — reasoning, answer and tool
+calls, streaming live. Works for both runtimes; the relay is hardened for a
+network-facing endpoint. See [release notes](release-notes-v0.6.0.md).
+
 Branching: each remaining phase is built on its own `feature/<task>` branch.
 When a batch is ready to ship, the feature branches merge into a release umbrella
 (e.g. **`feature/v0.1.0`**), which then merges to `main` and is tagged. (Early
@@ -349,7 +357,9 @@ A selected download's pane matches the session Monitor: a status header
 per-second history and average, and a `Downloaded` bar. Hub transfers report
 progress at least every 250 ms so slow links chart smoothly. See ADR-021.
 
-### Unreleased — Debug pane — `feature/debug-pane`
+### v0.6.0 — the Debug view: requests as conversations
+
+Merged to `main` through PR #46 (`feature/debug-pane`).
 
 An opt-in per-profile `debug` option records every generation request a
 session serves through a detached `llmctl relay` on the public port (ADR-022).
