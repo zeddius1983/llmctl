@@ -1210,3 +1210,123 @@ why it failed.
 log are the natural next addition. The other views Strata offers (Requests,
 Connect, Engine, …) are on the roadmap. Whether a model fits the GPU is a
 question for launch time, not for a live bar.
+
+## ADR-022: Debug sessions record requests through a relay on the public port
+
+**Status:** Accepted (2026-12-01).
+
+**Context:** Debugging an agent or a chat client against a local model means
+seeing what it actually sent — the system prompt, the history, the tools — and
+what the model did with it, reasoning included. Neither runtime says. Checked
+against llama.cpp b12359:
+
+- `-v` logs every streamed chunk and the parsed final message (reasoning and
+  answer), but not the request's messages, and wrote ~2,700 lines (940 KB) for
+  one 119-token reply. Parsing that is not viable, and it slows the server.
+- `--log-prompts-dir` writes the templated prompt only — no answer, no
+  reasoning, and the messages already flattened into chat-template tokens.
+- `/slots` carries token counts, no text.
+
+So the wire is the only place a conversation can be read whole, and that works
+the same for FastFlowLM.
+
+**Decision:** A per-profile `debug` option (`off` by default, both runtimes) puts
+a recording relay in front of the server.
+
+- *The option is llmctl's own.* `OptionSpec.cli` is empty, which
+  `Command::append_options` skips, so it never reaches a command line. It is
+  one shared `runtime::DEBUG_OPTION` in both runtimes' tables.
+- *The relay is a process, not a thread.* Sessions outlive the TUI (ADR-005),
+  so recording has to as well. The relay is the llmctl binary itself,
+  `llmctl relay --host H --port P --upstream U --transcript F --watch PID`,
+  spawned detached by the same supervisor. It exits when the server is gone:
+  it watches the pid llmctl spawned and, if that was a launcher that handed off
+  and exited, re-acquires the real server from `/proc` by binary, model token
+  and private port (`--server-binary`/`--server-token`, the same
+  `proc::find_server` the Session Manager uses), leaving only after three
+  seconds with neither. llmctl also stops it on stop, kill, restart, a crash
+  seen by refresh, and when rediscovery prunes a dead record.
+- *Identity stays with the server.* The relay and the server are two sessions
+  of one record: `SessionRecord.relay` (`pid`, `upstream_port`, `transcript`)
+  is added beside the server's own fields, which keep meaning what they always
+  did. `port` stays the public port (endpoint, list column, health probe — which
+  therefore checks the whole path), and `server_port()` gives the private one
+  for `/proc` re-acquisition. Wrapping the server in the relay was rejected:
+  with the distrobox `llama-server` wrapper, killing the launcher leaves the
+  in-container server running, and llmctl already knows how to find and signal
+  that process directly. A relay is recognized by its transcript path on its
+  command line, so a recycled pid is never signalled.
+- *Ports.* The server gets `--host 127.0.0.1 --port <kernel-chosen>`; the relay
+  binds the profile's host and the port `resolve_port` picked, as a server would.
+- *Forwarding.* Plain std threads and HTTP/1.1, no new dependencies. Each
+  request goes upstream on its own connection with `Connection: close`, so the
+  end of the server's bytes is the end of its reply and the relay never frames a
+  response. Bytes are written to the client as they arrive (streaming is not
+  delayed) and decoded from a copy: chunked encoding, then SSE `data:` lines.
+  A client `Expect: 100-continue` is answered by the relay. An unreachable
+  server is a 502, which the health probe reads as still loading. A request
+  body is read into memory as it arrives, never sized from the client's
+  `Content-Length`, and one over 128 MiB (declared or chunked) is answered 413
+  rather than read: the relay may face a network, and must not be the weak
+  point that takes the endpoint down. Every line read is bounded as it is
+  read, not after it ends: a request head to 64 KiB in all, a chunk-size or
+  trailer line to 4 KiB. At most 128 clients are served at once (one more gets a
+  503 without a thread), a client quiet for 60 s or not reading a reply for
+  120 s is let go, and a worker that cannot be started drops its connection
+  rather than the relay.
+- *Cancellation.* While the relay waits on the server — a non-streamed reply
+  or a long prefill writes nothing for a while — a thread peeks at the client
+  socket (`MSG_PEEK`, so a keep-alive client's next request is not consumed).
+  A close shuts the server connection, which llama.cpp takes as a cancel
+  (`cancel task`, slot released), and the request is recorded as 499. A client
+  that half-closes its side after sending a request would be read as leaving;
+  HTTP clients do not do that.
+- *What is recorded.* POSTs to `…/chat/completions`, `…/completions`,
+  `/completion`, `…/messages` and `…/responses`; everything else passes through
+  unrecorded. The transcript is JSONL: a `request` event (body as JSON, with
+  encoded payloads elided to their size — base64 `data:` URLs, and base64
+  `data`/`file_data` members; text is never judged binary by its looks), a
+  `delta` event at most every 200 ms while a reply streams, and a `reply` event
+  with the whole reply, status, time and error. `Assembler` recognizes each API
+  dialect by its fields rather than by the endpoint. Over 32 MB the file is
+  rotated to `.1`; the Debug pane reads the newest 8 MB and keeps 100 requests.
+  Restarts append to the same transcript; removing the session deletes it.
+- *The view (revised 2026-12-02).* A recorded request is shown as turns:
+  settings line, system/user/assistant/tool, thinking dimmed, answer, tool
+  calls, finish reason, following its streaming tail. The first cut put this in
+  a third per-session tab (`l` cycling Monitor → Log → Debug) with `[`/`]` to
+  step between requests; finding a request that way was the hard part. It is
+  now a **Requests** pane in the jobs column, below Downloads:
+  - *Across sessions.* One list, newest first, of every recording session's
+    requests, running or stopped (a stopped session's transcript lasts until
+    `d`). The selection is shared with Sessions and Downloads, so while it is on
+    a request no session is selected and a per-session filter would have
+    nothing to follow; one timeline also suits an agent using two models. Each
+    row: status glyph, time, model, the last thing the client said (user
+    message, tool result, or prompt), and duration — or the status code on
+    failure. A recording session that is running shows `◉` in place of `●`
+    (`◉ Running · recording` in the Monitor header); other states keep their
+    own glyphs, since there the server is not serving. A separate marker column
+    was tried first and dropped: it cost two columns on every row.
+  - *Order and the cursor.* The shared selection runs Sessions, Downloads, then
+    Requests. Requests come last because new ones arrive at the top of their
+    list, and anything ordered after them would shift under the cursor; the
+    pane is drawn last too. A selected request is pinned by id as newer ones
+    arrive, except the newest, which the cursor follows, so a live session can
+    be watched hands-free. `Tab` jumps to the next pane with rows.
+  - *Layout.* Without a recording session nothing changes (Sessions 70%,
+    Downloads 30%). With one: Sessions 40%, Downloads sized to their rows (3 to
+    8), Requests the rest.
+  - Selecting a request puts it in the column beside the list, titled ` Debug `;
+    `PgUp`/`PgDn` and the wheel scroll it, and `L` opens it full screen, where
+    `[`/`]` move to older and newer requests.
+
+**Consequences:** One extra process and one loopback hop per debug session; the
+hop costs far less than a token. The session command `y` yanks is the server's,
+on its private port. Every recorded conversation is on disk in clear text,
+which is why the option is off by default and the file goes with the session.
+Transcripts and session logs (FastFlowLM logs request bodies) are created
+owner-only (`0600`, existing files narrowed on open), and the log directory is
+set to `0700` at startup, whatever the umask.
+Follow-ups: tool-call arguments stream only at the end of a reply, and there is
+no search across requests or "copy as curl" yet.

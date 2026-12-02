@@ -18,6 +18,19 @@ pub struct DownloadRecord {
     pub blobs: Vec<DownloadBlob>,
 }
 
+/// The debug relay in front of a session's server (see [`crate::relay`]).
+///
+/// With one, the session's `port` is the relay's, and the server listens on
+/// `upstream_port` on the loopback interface.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelayRecord {
+    pub pid: i32,
+    pub upstream_port: u16,
+    /// The JSONL transcript the relay appends to; also what identifies the
+    /// relay's process, since no other process has it on its command line.
+    pub transcript: PathBuf,
+}
+
 /// Everything we persist about a launched server, enough to rediscover it,
 /// show it in the manager, copy its endpoint, and restart it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +63,9 @@ pub struct SessionRecord {
     pub download: Option<DownloadRecord>,
     /// Process start time, seconds since the Unix epoch (for uptime).
     pub started_unix: u64,
+    /// Set when the session records its requests for the Debug pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayRecord>,
 }
 
 /// Records written before llmctl knew about multiple runtimes are all
@@ -78,6 +94,12 @@ impl SessionRecord {
         {
             warn!(path = %path.display(), %err, "failed to remove session record");
         }
+    }
+
+    /// The port the server process itself listens on: behind a debug relay,
+    /// the private one; otherwise the session's own.
+    pub fn server_port(&self) -> u16 {
+        self.relay.as_ref().map_or(self.port, |relay| relay.upstream_port)
     }
 
     /// The connectable OpenAI-compatible endpoint URL.

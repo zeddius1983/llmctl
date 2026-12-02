@@ -29,6 +29,10 @@ impl Command {
     /// (llama.cpp's `reasoning-effort` becomes a JSON kwarg).
     pub fn append_options(argv: &mut Vec<String>, schema: &OptionSchema, options: &[OptionItem]) {
         for opt in options {
+            // An option with no flag is llmctl's own (`debug`).
+            if opt.spec.cli.is_empty() {
+                continue;
+            }
             if schema.matching_omit_token(opt.spec.key, &opt.value).is_some() {
                 continue;
             }
@@ -97,6 +101,26 @@ mod tests {
                 .collect(),
         };
         assert_eq!(cmd.display(), "server -m '/m/my model.gguf' 'it'\\''s' '' '$(cmd)'");
+    }
+
+    /// `debug` is llmctl's own option: on or off, the server never sees it.
+    #[test]
+    fn llmctls_own_options_stay_off_the_command_line() {
+        use crate::domain::OptionItem;
+        let schema = &crate::runtime::llama_cpp::SCHEMA;
+        for value in ["on", "off"] {
+            let debug = schema.spec("debug").expect("llama.cpp offers debug");
+            let options = [OptionItem {
+                spec: debug,
+                value: value.into(),
+                default: "off".into(),
+                range: None,
+            }];
+            let mut argv = vec!["server".to_string()];
+            Command::append_options(&mut argv, schema, &options);
+            assert_eq!(argv, ["server"], "debug={value}");
+        }
+        assert!(crate::runtime::flm::SCHEMA.spec("debug").is_some(), "and so does FastFlowLM");
     }
 
     #[test]

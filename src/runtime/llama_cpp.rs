@@ -346,6 +346,7 @@ pub static SPECS: &[OptionSpec] = &[
         step: 1.0,
         description: "TCP port the server listens on.",
     },
+    super::DEBUG_OPTION,
 ];
 
 /// llama.cpp's option-omission rules. For on/off/auto enums the omitted state is
@@ -360,6 +361,7 @@ fn omit_token(key: &str) -> Option<&'static str> {
         // `jinja=on` is llama.cpp's default (omitted); `off` adds the bare
         // `--no-jinja` flag (see [`is_flag`]).
         "jinja" => Some("on"),
+        "debug" => Some("off"),
         "batch-size" | "device" | "gpu-layers" | "threads" | "cache-type-k" | "cache-type-v"
         | "spec-draft-n-max" | "spec-draft-n-min" | "reasoning-effort" | "chat-template"
         | "ctx-size" | "temperature" | "top-p" | "top-k" | "min-p" | "repeat-penalty"

@@ -71,6 +71,15 @@ completions to the event loop.
     with a 70/30 split; both panes map into one continuous selection index and
     share the right-hand Monitor pane. A download's Monitor charts its speed,
     sampled per second by `downloads::TransferRate`.
+- **`relay/`** — the debug relay (ADR-022). `mod.rs` runs as `llmctl relay …`,
+  a detached HTTP/1.1 forwarder on a debug session's public port: one thread
+  per client connection, a fresh `Connection: close` upstream connection per
+  request, bytes copied through as they arrive and decoded from a copy.
+  `transcript.rs` is the JSONL format (`request` / `delta` / `reply` events) and
+  the dialect-agnostic `Assembler` that rebuilds reasoning, answer, tool calls
+  and token counts from SSE chunks or a whole body. `session/debug.rs` follows
+  a transcript for the Session Manager; `ui/debug.rs` renders an exchange as
+  turns.
 - **`runtime/`** — `RuntimeBackend` capabilities and stable `RuntimeId` keys.
   `llama_cpp.rs` and `flm.rs` own discovery, schemas, templates, model enumeration,
   downloads, launch commands, and readiness/identity conventions.

@@ -349,12 +349,34 @@ A selected download's pane matches the session Monitor: a status header
 per-second history and average, and a `Downloaded` bar. Hub transfers report
 progress at least every 250 ms so slow links chart smoothly. See ADR-021.
 
+### Unreleased — Debug pane — `feature/debug-pane`
+
+An opt-in per-profile `debug` option records every generation request a
+session serves through a detached `llmctl relay` on the public port (ADR-022).
+A Requests pane below Downloads lists every recorded request across sessions,
+newest first; selecting one shows it beside the list as a conversation —
+reasoning dimmed, the answer and tool calls, streaming live — and `L` opens it
+full screen. `Tab` jumps between panes.
+
 ## Next (post-v0.3.1)
 
 ### Online Hugging Face follow-ups
 - [ ] Recent sorting and size/quantization filters
 - [ ] Optional per-model MTP/projector precision selector; discovery currently
       follows the publisher's root default and deterministic precision fallback
+
+### Session log retention
+Every launch and restart writes `~/.local/state/llmctl/logs/session-<id>.log`
+(`<id>` is `<launch unix time>-<counter>`), and nothing deletes them — 379
+files / 30 MB after a few months. Removing a session with `d` deletes its record
+and debug transcript, but not its log.
+- [ ] A configurable retention, e.g. `[logs] keep_days = 30` in `config.toml`
+      (`0` = keep forever): at startup, delete session logs, rotated debug
+      transcripts (`*.debug.jsonl.1`) and orphaned transcripts older than that.
+      Never touch the files of a session that is still tracked (live, or
+      stopped but not yet removed)
+- [ ] Delete a session's `.log` together with it on `d`, as its transcript
+      already is
 
 ### Help overlay on a short terminal
 - [ ] The help popup is ~44 rows of content and 24 rows is now a supported
@@ -392,6 +414,26 @@ the sixth. Hardware is left to nvtop and btop.
       (the command line and `/props`)
 - [x] A download gets a Monitor of its own: status header, a speed tile with
       a per-second history, and a progress bar (v0.5.2)
+- [x] Debug view: recorded requests as conversations, via an opt-in relay
+      (ADR-022)
+- [x] A Requests pane across all recording sessions (ADR-022, revised)
+- [ ] Debug follow-ups: live tool-call arguments, search or a per-model filter
+      across recorded requests
+- [ ] Debug: copy out of the view (undecided). Mouse capture means terminal
+      selection needs Shift and copies a screen rectangle — borders, the list
+      beside it, hard breaks where text wrapped. Cheap option: keys that copy
+      over OSC 52 (`y` the answer, `Y` the whole conversation as text, `J` the
+      raw request JSON, for replaying with curl) plus a borderless full-screen
+      view so a Shift-drag selection is clean. Bigger options: a keyboard
+      selection mode (`v`, `j`/`k`, `y`; about half a day), or mouse-drag
+      selection inside llmctl (more, only if the keys fall short)
+- [ ] Debug: Markdown rendering with a raw/formatted toggle (undecided). `m`
+      switches; formatted by default — headings and bold, italics, inline code
+      and fenced blocks in their own colour with the language shown, list
+      bullets, link text with the URL dimmed; tables and LaTeX stay as written.
+      Applies to answers, thinking and request messages. Needs `pulldown-cmark`
+      (small, pure Rust) and a style-preserving word wrap, which is most of the
+      work; about half a day
 
 Ideas for the Monitor's lower half, each for its own branch. Checked against
 real llama.cpp logs (build 620d222, 2026-10-26). The server logs at

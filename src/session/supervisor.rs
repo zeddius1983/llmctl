@@ -6,7 +6,6 @@
 //! signal the whole process group. A daemon or `systemd-run` backend could
 //! implement the same trait later.
 
-use std::fs::File;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -68,10 +67,9 @@ impl SessionSupervisor for DetachedSupervisor {
         if let Some(parent) = spec.log_file.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        let log = File::options()
-            .create(true)
-            .append(true)
-            .open(&spec.log_file)
+        // Owner-only, like a transcript: a server's log can hold what it was
+        // sent (FastFlowLM logs every request body).
+        let log = crate::relay::open_private(&spec.log_file)
             .with_context(|| format!("opening log {}", spec.log_file.display()))?;
         let log_err = log.try_clone().context("cloning log handle")?;
 

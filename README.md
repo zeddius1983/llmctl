@@ -161,7 +161,8 @@ overlay.
 | `x` / `K` | Stop / kill a server; cancel a download |
 | `R` | Restart a server or resume a download |
 | `l` / `→` | Tail the session's log beside the list (again for the Monitor) |
-| `L` | View the log full screen |
+| `L` | View the log — or the selected recorded request — full screen |
+| `Tab` | Jump between Sessions, Downloads and Requests |
 | `c` | Copy endpoint |
 | **General** | |
 | `F5` | Rescan / reload |
@@ -191,18 +192,43 @@ between them.
   the progress lines llama.cpp prints every few seconds. FastFlowLM reports
   only finished requests, so its status stays `● Running`. A narrow pane drops
   the uptime and then the model name, both of which the list shows.
-- **Tiles.** Boxed tiles for decode, prefill, CPU and memory. While a request
-  runs, its tile shows the live rate in green with a `●` beside the title.
-  The rate sparklines advance with every progress report; CPU and memory
-  sample once a second over the last minute.
+- **Tiles.** Boxed decode and prefill tiles with a two-row sparkline of recent
+  requests. While a request runs, its tile shows the live rate in green with a
+  `●` beside the title.
 - **Context fill.** How much of the context the last request occupied, read from
   the server's log: llama.cpp's slot lines, FastFlowLM's KV usage.
-- **GPU** (AMD, read from `amdgpu` sysfs). Busy, clock, power and temperature
-  tiles, plus VRAM/GTT bars. These figures cover the whole machine and are
-  labelled system-wide, so two servers on one GPU show the same numbers.
-- **RAM bar** for system memory.
 
-llmctl samples the machine only while a session is live.
+Machine-wide figures (GPU, VRAM, RAM) are left to `nvtop` and `btop`.
+
+### Debug: what the model was asked and what it answered
+
+Set a profile's `debug` option to `on` and the session records every
+generation request — OpenAI chat and text completions, llama.cpp's
+`/completion`, Anthropic `/v1/messages`, and OpenAI `/v1/responses` — with the
+reply the model gave. Such a session shows `◉` instead of `●` while it runs (`◉ Running · recording` in
+the Monitor), and a
+**Requests** pane appears below Downloads: every recorded request across all
+sessions, running or stopped, newest first — status (`▶` generating, `✓` done,
+`✖` failed or cancelled), time, model, the last thing the client said, and how
+long it took. Each session keeps its last hundred.
+
+Select a request and the column beside the list shows it as a conversation:
+the request's settings (model, sampling, tools), then each `system` / `user` /
+`assistant` / `tool` turn, the model's **thinking** (dimmed), its answer, and
+any tool calls. A request in progress streams in as it is generated. On the
+newest request the cursor follows new ones as they arrive; on an older one it
+stays put. `PgUp`/`PgDn` or the wheel scroll the conversation, `Tab` jumps
+between panes, and `L` opens it full screen, where `[`/`]` step to older and
+newer requests.
+
+Neither runtime logs the messages it is sent, so llmctl puts a small relay on
+the session's port — the same `llmctl` binary, detached like the server — and
+moves the server to a private loopback port. Clients connect exactly as before;
+replies pass through as they arrive. The transcript is a JSONL file beside the
+session's log (`session-<id>.debug.jsonl`, set aside as `.1` past 32 MB), it
+survives a restart, and it is deleted when the session is removed with `d`.
+Attached images are recorded as their size, not their bytes. The option is off
+by default: a transcript holds whole conversations.
 
 Sessions are grouped under the runtime serving them, so "what have I got up on
 the NPU?" is one glance rather than a scan down a backend column. Columns are
@@ -217,7 +243,8 @@ those of a busy one.
 Each runtime exposes its own curated option set, edited with live validation and
 auto-saved per model. llama.cpp covers context size, GPU layers, device
 selection (including CPU-only), sampling, threads and batching, flash attention, KV cache types,
-multi-GPU placement, server slots, speculative decoding, and host/port —
+multi-GPU placement, server slots, speculative decoding, host/port, and
+`debug` request recording (both runtimes) —
 including `mtp-*`, `dflash-*`, and `mmproj-*` companions found beside a model,
 which are wired to the right flag on their own. An NPU has none of those, so
 FastFlowLM gets its own vocabulary: power mode, context and prefill chunk

@@ -30,6 +30,7 @@ use crate::domain::human_size;
 use crate::session::throughput::{Phase, format_rate};
 use crate::session::{Session, SessionStatus, format_uptime};
 
+mod debug;
 mod monitor;
 
 const ACCENT: Color = Color::Yellow;
@@ -83,6 +84,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Screen::Browser => draw_browser(frame, app),
         Screen::Sessions => draw_sessions(frame, app),
         Screen::Logs => draw_logs(frame, app),
+        Screen::Debug => draw_debug(frame, app),
     }
 
     if app.modals.help() {
@@ -354,7 +356,11 @@ fn render_option_detail(frame: &mut Frame, area: Rect, app: &App) {
                 kv("Range", o.range.as_deref().unwrap_or("free-form")),
                 Line::raw(""),
                 Line::from("CLI".bold()),
-                Line::from(o.spec.cli),
+                Line::from(if o.spec.cli.is_empty() {
+                    "(llmctl's own, not passed on)"
+                } else {
+                    o.spec.cli
+                }),
                 Line::raw(""),
                 Line::from(o.spec.description),
             ])
@@ -578,7 +584,7 @@ fn draw_sessions(frame: &mut Frame, app: &mut App) {
     let title = Line::from(vec![
         Span::styled(format!(" {ICON_SESSION}  Sessions "), Style::default().fg(ACCENT).bold()),
         Span::styled(
-            format!("({} jobs)", app.async_job_count()),
+            format!("({} jobs)", app.sessions.sessions.len() + app.downloads.jobs.len()),
             Style::default().fg(Color::DarkGray),
         ),
     ]);
@@ -591,9 +597,8 @@ fn draw_sessions(frame: &mut Frame, app: &mut App) {
     // And the mouse handler these, to scroll whichever the pointer is over.
     app.session_view.list_area = Some(jobs);
     app.session_view.detail_area = detail;
-    let [sessions, downloads] =
-        Layout::vertical([Constraint::Percentage(70), Constraint::Percentage(30)]).areas(jobs);
     let focused = app.selected_server_session().is_some() || app.async_job_count() == 0;
+    let (sessions, downloads, requests) = job_panes(jobs, app);
     render_session_list(
         frame,
         sessions,
@@ -602,19 +607,42 @@ fn draw_sessions(frame: &mut Frame, app: &mut App) {
         focused,
     );
     render_download_list(frame, downloads, app);
+    if let Some(requests) = requests {
+        render_request_list(frame, requests, app);
+    }
     if let Some(detail) = detail {
-        match app.session_view.pane {
-            // A download has no log, so its facts hold the column either way.
-            SessionPane::Log if app.selected_server_session().is_some() => {
-                let back = app.session_view.pane_log_back;
-                app.session_view.pane_log_back =
-                    render_session_log(frame, detail, app.selected_server_session(), back);
+        if app.selected_request().is_some() {
+            let back = debug::render(
+                frame,
+                detail,
+                request_pane_block(),
+                app.selected_exchange(),
+                app.session_view.debug_back,
+            );
+            app.session_view.debug_back = back;
+        } else {
+            match app.session_view.pane {
+                // A download has no log, so its facts hold the column either way.
+                SessionPane::Log if app.selected_server_session().is_some() => {
+                    let back = app.session_view.pane_log_back;
+                    app.session_view.pane_log_back =
+                        render_session_log(frame, detail, app.selected_server_session(), back);
+                }
+                _ => render_session_monitor(frame, detail, app),
             }
-            _ => render_session_monitor(frame, detail, app),
         }
     }
 
-    let keys = if let Some(download) = app.selected_model_download() {
+    let keys = if app.selected_request().is_some() {
+        vec![
+            ("j/k", "move"),
+            ("PgUp/PgDn", "scroll"),
+            ("L", "full view"),
+            ("Tab", "pane"),
+            ("Esc", "back"),
+            ("q", "quit"),
+        ]
+    } else if let Some(download) = app.selected_model_download() {
         match &download.status {
             ModelDownloadStatus::Downloading => {
                 vec![("x", "cancel"), ("Esc", "back"), ("q", "quit")]
@@ -634,18 +662,13 @@ fn draw_sessions(frame: &mut Frame, app: &mut App) {
             SessionPane::Monitor => ("l", "log"),
             SessionPane::Log => ("l", "monitor"),
         };
-        vec![
-            ("x", "stop"),
-            ("K", "kill"),
-            ("R", "restart"),
-            pane,
-            ("L", "full log"),
-            ("c", "copy url"),
-            ("y", "yank cmd"),
-            ("d", "remove"),
-            ("Esc", "back"),
-            ("q", "quit"),
-        ]
+        let mut keys = vec![("x", "stop"), ("K", "kill"), ("R", "restart"), pane];
+        keys.extend([("L", "full log"), ("c", "copy url"), ("y", "yank cmd"), ("d", "remove")]);
+        if !app.request_rows().is_empty() {
+            keys.push(("Tab", "pane"));
+        }
+        keys.extend([("Esc", "back"), ("q", "quit")]);
+        keys
     };
     render_keyline(frame, footer, &keys);
 }
@@ -823,13 +846,11 @@ fn session_row(
     columns: &[Column],
     now: Instant,
 ) -> Line<'static> {
-    let mut spans = vec![
-        Span::styled(
-            format!("{} ", session.status.glyph()),
-            Style::default().fg(status_color(session.status)),
-        ),
-        Span::raw(pad_right(&truncate_right(&session.record.name, name_width), name_width)),
-    ];
+    let mut spans = vec![Span::styled(
+        format!("{} ", session.glyph()),
+        Style::default().fg(status_color(session.status)),
+    )];
+    spans.push(Span::raw(pad_right(&truncate_right(&session.record.name, name_width), name_width)));
     for column in columns {
         let live = match column {
             Column::Decode => session.throughput.current(Phase::Decode, now),
@@ -1157,6 +1178,116 @@ fn draw_logs(frame: &mut Frame, app: &mut App) {
     render_keyline(frame, footer, &keys);
 }
 
+/// The selected recorded request over the whole screen.
+fn draw_debug(frame: &mut Frame, app: &mut App) {
+    let [header, body, footer] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)])
+            .areas(frame.area());
+    let following = app.session_view.debug_back == 0
+        && app.selected_exchange().is_some_and(|(_, e)| e.in_flight());
+    let title = Line::from(vec![
+        Span::styled(format!(" {ICON_LOG}  Debug"), Style::default().fg(ACCENT).bold()),
+        Span::styled(
+            if following { "  [following]" } else { "" }.to_string(),
+            Style::default().fg(Color::Green),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(title), header);
+    let back = debug::render(
+        frame,
+        body,
+        pane_block("Request", true),
+        app.selected_exchange(),
+        app.session_view.debug_back,
+    );
+    app.session_view.debug_back = back;
+    let keys = [
+        ("j/k", "scroll"),
+        ("g/G", "top/end"),
+        ("[/]", "older/newer"),
+        ("Esc", "back"),
+        ("q", "quit"),
+    ];
+    render_keyline(frame, footer, &keys);
+}
+
+/// Split the jobs column into Sessions, Downloads, and — once any session is
+/// recording — Requests.
+///
+/// Requests take what Sessions and Downloads leave: they are what there is
+/// most of, and the pane a debugging user is working in. Downloads shrink to
+/// what they hold, within bounds, since they are usually few or none.
+fn job_panes(jobs: Rect, app: &App) -> (Rect, Rect, Option<Rect>) {
+    let recording = app.sessions.sessions.iter().any(|s| s.debug.is_some());
+    if !recording {
+        let [sessions, downloads] =
+            Layout::vertical([Constraint::Percentage(70), Constraint::Percentage(30)]).areas(jobs);
+        return (sessions, downloads, None);
+    }
+    let download_rows = (app.downloads.jobs.len() as u16 + 2).clamp(3, 8);
+    let [sessions, downloads, requests] = Layout::vertical([
+        Constraint::Percentage(40),
+        Constraint::Length(download_rows),
+        Constraint::Min(0),
+    ])
+    .areas(jobs);
+    (sessions, downloads, Some(requests))
+}
+
+/// Every request the debug sessions recorded, newest first.
+fn render_request_list(frame: &mut Frame, area: Rect, app: &App) {
+    let rows = app.request_rows();
+    let row_width = area.width.saturating_sub(4) as usize;
+    let model_width = rows
+        .iter()
+        .map(|row| app.sessions.sessions[row.session].record.name.width())
+        .max()
+        .unwrap_or(0)
+        .min(24);
+    let now = debug::now_ms();
+    let items: Vec<ListItem> = if rows.is_empty() {
+        let endpoint = app
+            .sessions
+            .sessions
+            .iter()
+            .find(|s| s.debug.is_some())
+            .map(|s| s.record.endpoint())
+            .unwrap_or_default();
+        vec![ListItem::new(Line::from(
+            format!("No requests yet. Point a client at {endpoint}.").dim(),
+        ))]
+    } else {
+        rows.iter()
+            .filter_map(|row| {
+                let session = &app.sessions.sessions[row.session];
+                let exchange = session.debug.as_ref()?.exchanges.get(row.exchange)?;
+                Some(ListItem::new(debug::request_line(
+                    &session.record.name,
+                    exchange,
+                    model_width,
+                    row_width,
+                    now,
+                )))
+            })
+            .collect()
+    };
+    let start = app.sessions.sessions.len() + app.downloads.jobs.len();
+    let selected = app
+        .session_view
+        .selection
+        .selected()
+        .and_then(|index| index.checked_sub(start))
+        .filter(|index| *index < rows.len());
+    let mut state = ListState::default();
+    state.select(selected);
+    let title = format!("Requests ({})", rows.len());
+    let list = List::new(items)
+        .block(pane_block(&title, selected.is_some()))
+        .highlight_style(Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▌ ");
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 /// Render a single-line key hint row (used by the Session/Logs screens).
 fn render_keyline(frame: &mut Frame, area: Rect, keys: &[(&str, &str)]) {
     let mut spans = vec![Span::raw(" ")];
@@ -1260,7 +1391,8 @@ fn render_help(frame: &mut Frame, area: Rect) {
         help_row("x / K", "stop / kill / cancel"),
         help_row("R", "restart / resume"),
         help_row("l / →", "session log beside the list"),
-        help_row("L", "log full screen"),
+        help_row("L", "log (or the selected request) full screen"),
+        help_row("Tab", "jump between sessions, downloads and requests"),
         help_row("c", "copy endpoint"),
         Line::raw(""),
         Line::from("General".bold()),
@@ -1448,6 +1580,15 @@ fn session_pane_block(showing: SessionPane) -> Block<'static> {
             Span::styled("│", Style::default().fg(Color::DarkGray)),
             view("Log", SessionPane::Log),
         ]))
+}
+
+/// The column beside the list while a recorded request is selected.
+fn request_pane_block() -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(" Debug ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
 }
 
 /// A download's Monitor has no Log beside it: a transfer writes none.
@@ -1745,6 +1886,7 @@ mod tests {
                     .unwrap()
                     .as_secs()
                     - 9_240,
+                relay: None,
             },
             crate::session::SessionStatus::Running,
             throughput,
