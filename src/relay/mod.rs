@@ -407,7 +407,10 @@ fn read_body(reader: &mut impl BufRead, head: &Head) -> Result<Vec<u8>, BodyErro
                     }
                 }
             }
-            if body.len() as u64 + size > BODY_LIMIT {
+            // Against what is left rather than by adding: a size near
+            // `u64::MAX` would wrap the sum past the check. `body` never
+            // exceeds the limit, so the subtraction cannot.
+            if size > BODY_LIMIT - body.len() as u64 {
                 return Err(BodyError::TooLarge);
             }
             read_exactly(reader, size, &mut body)?;
@@ -928,6 +931,9 @@ mod tests {
 
         let head = Head::parse("POST / HTTP/1.1\r\nTransfer-Encoding: chunked").unwrap();
         let mut reader = BufReader::new(&b"fffffffffffff\r\n"[..]);
+        assert!(matches!(read_body(&mut reader, &head), Err(BodyError::TooLarge)));
+        // Regression: a size that wraps the running total past zero.
+        let mut reader = BufReader::new(&b"1\r\na\r\nffffffffffffffff\r\naaaa"[..]);
         assert!(matches!(read_body(&mut reader, &head), Err(BodyError::TooLarge)));
 
         // A body that stops short of its length is an error, not a hang or a
