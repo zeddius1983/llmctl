@@ -56,6 +56,10 @@ pub struct Args {
     pub transcript: PathBuf,
     /// The server's process: the relay exits once it is gone.
     pub watch: Option<i32>,
+    /// What identifies the server in `/proc` — its binary and the model token
+    /// on its command line — so a launcher that hands off to the real server
+    /// under another pid does not end the relay (see [`Watcher`]).
+    pub server: Option<(String, String)>,
 }
 
 impl Args {
@@ -76,6 +80,14 @@ impl Args {
         if let Some(pid) = self.watch {
             argv.extend(["--watch".into(), pid.to_string()]);
         }
+        if let Some((binary, token)) = &self.server {
+            argv.extend([
+                "--server-binary".into(),
+                binary.clone(),
+                "--server-token".into(),
+                token.clone(),
+            ]);
+        }
         argv
     }
 
@@ -86,6 +98,8 @@ impl Args {
         let mut upstream = None;
         let mut transcript = None;
         let mut watch = None;
+        let mut binary = None;
+        let mut token = None;
         let mut iter = args.iter();
         while let Some(flag) = iter.next() {
             let value = iter.next().ok_or_else(|| anyhow!("{flag} needs a value"))?;
@@ -95,6 +109,8 @@ impl Args {
                 "--upstream" => upstream = Some(value.parse().context("--upstream")?),
                 "--transcript" => transcript = Some(PathBuf::from(value)),
                 "--watch" => watch = Some(value.parse().context("--watch")?),
+                "--server-binary" => binary = Some(value.clone()),
+                "--server-token" => token = Some(value.clone()),
                 other => return Err(anyhow!("unknown relay option {other}")),
             }
         }
@@ -104,6 +120,7 @@ impl Args {
             upstream: upstream.ok_or_else(|| anyhow!("--upstream is required"))?,
             transcript: transcript.ok_or_else(|| anyhow!("--transcript is required"))?,
             watch,
+            server: binary.zip(token),
         })
     }
 
@@ -130,10 +147,17 @@ pub fn run(args: &[String]) -> Result<()> {
     );
 
     if let Some(pid) = args.watch {
+        let server = args.server.clone();
+        let upstream = args.upstream;
         std::thread::spawn(move || {
+            let mut watcher = Watcher::new(pid);
+            let find = || {
+                let (binary, token) = server.as_ref()?;
+                crate::session::proc::find_server(binary, token, upstream)
+            };
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                if !crate::session::proc::is_alive(pid) {
+                if !watcher.check(crate::session::proc::is_alive, find) {
                     std::process::exit(0);
                 }
             }
@@ -152,6 +176,42 @@ pub fn run(args: &[String]) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Follows the server a relay fronts, so the relay leaves when it does.
+///
+/// The pid llmctl spawned may be a launcher that forks the real server and
+/// exits; the Session Manager re-acquires the server from `/proc` in that case
+/// (`proc::find_server`), and so does this. Only a few seconds with neither is
+/// the server gone, which also covers the moment between a launcher exiting
+/// and its child being findable.
+struct Watcher {
+    pid: i32,
+    misses: u8,
+}
+
+/// Consecutive checks without a server before the relay gives up.
+const WATCH_MISSES: u8 = 3;
+
+impl Watcher {
+    fn new(pid: i32) -> Self {
+        Self { pid, misses: 0 }
+    }
+
+    /// One check; `false` once the server is gone for good.
+    fn check(&mut self, alive: impl Fn(i32) -> bool, find: impl Fn() -> Option<i32>) -> bool {
+        if alive(self.pid) {
+            self.misses = 0;
+            return true;
+        }
+        if let Some(real) = find() {
+            self.pid = real;
+            self.misses = 0;
+            return true;
+        }
+        self.misses += 1;
+        self.misses < WATCH_MISSES
+    }
 }
 
 /// Append-only transcript, shared by every connection.
@@ -325,7 +385,60 @@ fn upstream_request(head: &Head, body: &[u8]) -> Vec<u8> {
 }
 
 /// Relay one client connection's requests until it closes.
+///
+/// The connection is shut down on the way out rather than just dropped: a
+/// [`hang_up_watch`] thread may still hold a handle to it, and only a shutdown
+/// tells the client the conversation is over.
 fn serve(client: TcpStream, upstream: u16, transcript: &Transcript, ids: &AtomicU64) -> Result<()> {
+    let handle = client.try_clone();
+    let result = relay_requests(client, upstream, transcript, ids);
+    if let Ok(handle) = handle {
+        let _ = handle.shutdown(std::net::Shutdown::Both);
+    }
+    result
+}
+
+/// Abort the server's work if the client hangs up while waiting for it.
+///
+/// Reading the server's reply blocks until the server writes, which for a
+/// non-streamed request or a long prompt is the whole job; a client that gives
+/// up in the meantime would otherwise only be noticed by the next write, after
+/// the server had spent the time anyway. This thread peeks at the client
+/// instead — without consuming anything a keep-alive client sends next — and
+/// on a close shuts the server connection, which llama.cpp and FastFlowLM both
+/// take as a cancellation. It ends when the client sends more, closes, or the
+/// connection is shut down by [`serve`].
+fn hang_up_watch(client: &TcpStream, server: &TcpStream) -> Option<Arc<HangUp>> {
+    let client = client.try_clone().ok()?;
+    let server = server.try_clone().ok()?;
+    let state = Arc::new(HangUp::default());
+    let shared = Arc::clone(&state);
+    std::thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        let closed = matches!(client.peek(&mut byte), Ok(0) | Err(_));
+        if closed && !shared.replied.load(Ordering::Acquire) {
+            shared.cancelled.store(true, Ordering::Release);
+            let _ = server.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    Some(state)
+}
+
+/// What a [`hang_up_watch`] and the request it guards tell each other.
+#[derive(Default)]
+struct HangUp {
+    /// The reply is over; a close after this is not a cancellation.
+    replied: std::sync::atomic::AtomicBool,
+    /// The client left first, and the server connection was cut.
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+fn relay_requests(
+    client: TcpStream,
+    upstream: u16,
+    transcript: &Transcript,
+    ids: &AtomicU64,
+) -> Result<()> {
     let _ = client.set_nodelay(true);
     let mut reader = BufReader::new(client.try_clone()?);
     let mut writer = client;
@@ -374,6 +487,7 @@ fn serve(client: TcpStream, upstream: u16, transcript: &Transcript, ids: &Atomic
         };
         let _ = server.set_nodelay(true);
         server.write_all(&upstream_request(&head, &body))?;
+        let hang_up = hang_up_watch(&writer, &server);
 
         let mut response = ResponseHead::default();
         let mut recorder = recording;
@@ -401,9 +515,18 @@ fn serve(client: TcpStream, upstream: u16, transcript: &Transcript, ids: &Atomic
                 recorder.feed(&response, body, transcript);
             }
         }
+        let mut status = response.status;
+        if let Some(hang_up) = &hang_up {
+            hang_up.replied.store(true, Ordering::Release);
+            if hang_up.cancelled.load(Ordering::Acquire) {
+                failure = Some("the client disconnected before the reply finished".into());
+                // nginx's "client closed request": not the server's failure.
+                status = status.or(Some(499));
+            }
+        }
         let keep_alive = failure.is_none() && response.reusable();
         if let Some(recorder) = recorder {
-            recorder.finish(transcript, failure, response.status);
+            recorder.finish(transcript, failure, status);
         }
         if !keep_alive {
             return Ok(());
@@ -621,6 +744,7 @@ mod tests {
             upstream: 41234,
             transcript: PathBuf::from("/state/session-1.debug.jsonl"),
             watch: Some(4242),
+            server: Some(("/usr/bin/llama-server".into(), "/m/model.gguf".into())),
         };
         let argv = args.argv(Path::new("/usr/bin/llmctl"));
         assert_eq!(argv[..2], ["/usr/bin/llmctl", "relay"]);
@@ -631,6 +755,65 @@ mod tests {
             "[::]:8000",
             "an IPv6 interface is bracketed"
         );
+    }
+
+    /// Regression: the relay watched only the pid llmctl spawned, so a
+    /// launcher that forks the server and exits took the endpoint down with it.
+    #[test]
+    fn the_watcher_follows_a_launcher_to_its_server_and_waits_out_a_gap() {
+        let mut watcher = Watcher::new(10);
+        assert!(watcher.check(|pid| pid == 10, || None), "the launcher is still up");
+        // The launcher exits; the real server is found under its own pid.
+        assert!(watcher.check(|pid| pid == 20, || Some(20)));
+        assert_eq!(watcher.pid, 20);
+        assert!(watcher.check(|pid| pid == 20, || None));
+        // The server dies: a short gap is tolerated, then the relay leaves.
+        assert!(watcher.check(|_| false, || None));
+        assert!(watcher.check(|_| false, || None));
+        assert!(!watcher.check(|_| false, || None));
+    }
+
+    /// Regression: a client that gave up while the server was still working
+    /// went unnoticed until the server next wrote, so the abandoned request
+    /// ran to completion.
+    #[test]
+    fn a_client_hanging_up_cancels_the_server_request() {
+        use std::sync::mpsc;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = server.local_addr().unwrap().port();
+        let (saw_close, closed) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let head = read_head(&mut reader).unwrap().unwrap();
+            read_body(&mut reader, &head).unwrap();
+            // "Prefill": write nothing, wait for the relay to give up on us.
+            let mut rest = Vec::new();
+            let _ = conn.read_to_end(&mut rest);
+            saw_close.send(()).unwrap();
+        });
+
+        let dir = std::env::temp_dir().join(format!("llmctl-relay-hangup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let transcript = Transcript::new(path.clone());
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = front.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            conn.write_all(b"POST /completion HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            // The client gives up before any reply.
+        });
+        let (conn, _) = front.accept().unwrap();
+        serve(conn, upstream, &transcript, &AtomicU64::new(0)).unwrap();
+
+        closed.recv_timeout(Duration::from_secs(5)).expect("the server connection was closed");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let last: Event = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        let Event::Reply { status: 499, error: Some(error), .. } = last else { panic!("{last:?}") };
+        assert!(error.contains("disconnected"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

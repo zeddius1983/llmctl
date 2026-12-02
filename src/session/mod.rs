@@ -430,8 +430,13 @@ impl SessionManager {
         let relay = match upstream {
             Some(upstream) => {
                 let transcript = transcript_path(&self.log_dir, &id);
+                let server = RelayedServer {
+                    pid: spawned.pid,
+                    binary: command.argv.first().cloned().unwrap_or_default(),
+                    token: req.model_path.clone(),
+                };
                 let relay =
-                    self.spawn_relay(&req.host, port, upstream, transcript, spawned.pid, &log_file);
+                    self.spawn_relay(&req.host, port, upstream, transcript, server, &log_file);
                 match relay {
                     Ok(relay) => Some(relay),
                     Err(error) => {
@@ -821,14 +826,12 @@ impl SessionManager {
         let relay = match (old_relay, upstream) {
             (Some(old), Some(upstream)) => {
                 let host = self.sessions[idx].record.host.clone();
-                match self.spawn_relay(
-                    &host,
-                    port,
-                    upstream,
-                    old.transcript,
-                    spawned.pid,
-                    &log_file,
-                ) {
+                let server = RelayedServer {
+                    pid: spawned.pid,
+                    binary: command.first().cloned().unwrap_or_default(),
+                    token: self.sessions[idx].record.model_path.clone(),
+                };
+                match self.spawn_relay(&host, port, upstream, old.transcript, server, &log_file) {
                     Ok(relay) => Some(relay),
                     Err(error) => {
                         let _ = self.supervisor.kill(spawned.pid);
@@ -932,7 +935,7 @@ impl SessionManager {
         port: u16,
         upstream: u16,
         transcript: PathBuf,
-        server_pid: i32,
+        server: RelayedServer,
         log_file: &std::path::Path,
     ) -> Result<RelayRecord> {
         let exe = self
@@ -944,12 +947,22 @@ impl SessionManager {
             port,
             upstream,
             transcript: transcript.clone(),
-            watch: Some(server_pid),
+            watch: Some(server.pid),
+            server: Some((server.binary, server.token)),
         };
         let spec = LaunchSpec { argv: args.argv(&exe), log_file: log_file.to_path_buf() };
         let spawned = self.supervisor.spawn(&spec)?;
         Ok(RelayRecord { pid: spawned.pid, upstream_port: upstream, transcript })
     }
+}
+
+/// The server a relay fronts, as the relay is to follow it: the pid llmctl
+/// spawned, and the binary and model token that re-acquire the real server if
+/// that pid was a launcher (see [`proc::find_server`]).
+struct RelayedServer {
+    pid: i32,
+    binary: String,
+    token: String,
 }
 
 /// The running llmctl binary, for starting relays. Replacing the binary while

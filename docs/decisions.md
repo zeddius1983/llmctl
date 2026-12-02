@@ -1239,9 +1239,13 @@ a recording relay in front of the server.
 - *The relay is a process, not a thread.* Sessions outlive the TUI (ADR-005),
   so recording has to as well. The relay is the llmctl binary itself,
   `llmctl relay --host H --port P --upstream U --transcript F --watch PID`,
-  spawned detached by the same supervisor. It exits when the watched server
-  process is gone; llmctl also stops it on stop, kill, restart, a crash seen by
-  refresh, and when rediscovery prunes a dead record.
+  spawned detached by the same supervisor. It exits when the server is gone:
+  it watches the pid llmctl spawned and, if that was a launcher that handed off
+  and exited, re-acquires the real server from `/proc` by binary, model token
+  and private port (`--server-binary`/`--server-token`, the same
+  `proc::find_server` the Session Manager uses), leaving only after three
+  seconds with neither. llmctl also stops it on stop, kill, restart, a crash
+  seen by refresh, and when rediscovery prunes a dead record.
 - *Identity stays with the server.* The relay and the server are two sessions
   of one record: `SessionRecord.relay` (`pid`, `upstream_port`, `transcript`)
   is added beside the server's own fields, which keep meaning what they always
@@ -1261,6 +1265,13 @@ a recording relay in front of the server.
   delayed) and decoded from a copy: chunked encoding, then SSE `data:` lines.
   A client `Expect: 100-continue` is answered by the relay. An unreachable
   server is a 502, which the health probe reads as still loading.
+- *Cancellation.* While the relay waits on the server — a non-streamed reply
+  or a long prefill writes nothing for a while — a thread peeks at the client
+  socket (`MSG_PEEK`, so a keep-alive client's next request is not consumed).
+  A close shuts the server connection, which llama.cpp takes as a cancel
+  (`cancel task`, slot released), and the request is recorded as 499. A client
+  that half-closes its side after sending a request would be read as leaving;
+  HTTP clients do not do that.
 - *What is recorded.* POSTs to `…/chat/completions`, `…/completions`,
   `/completion`, `…/messages` and `…/responses`; everything else passes through
   unrecorded. The transcript is JSONL: a `request` event (body as JSON, with
