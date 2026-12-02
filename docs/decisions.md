@@ -1268,7 +1268,9 @@ a recording relay in front of the server.
   body is read into memory as it arrives, never sized from the client's
   `Content-Length`, and one over 128 MiB (declared or chunked) is answered 413
   rather than read: the relay may face a network, and must not be the weak
-  point that takes the endpoint down.
+  point that takes the endpoint down. Every line read is bounded as it is
+  read, not after it ends: a request head to 64 KiB in all, a chunk-size or
+  trailer line to 4 KiB.
 - *Cancellation.* While the relay waits on the server — a non-streamed reply
   or a long prefill writes nothing for a while — a thread peeks at the client
   socket (`MSG_PEEK`, so a keep-alive client's next request is not consumed).

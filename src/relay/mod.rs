@@ -289,12 +289,44 @@ impl Head {
 /// Largest request head accepted.
 const HEAD_LIMIT: usize = 64 * 1024;
 
+/// Longest chunk-size or trailer line accepted in a chunked request body.
+const LINE_LIMIT: usize = 4 * 1024;
+
+/// Append one line, newline included, to `buf`, reading no more than `budget`
+/// bytes: a client that never sends the newline must not make the relay buffer
+/// without end. `Ok(0)` is the end of input; a line still open when the
+/// budget runs out is an error.
+fn read_line_within(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    budget: usize,
+) -> io::Result<usize> {
+    let read = reader.take(budget as u64).read_until(b'\n', buf)?;
+    if read > 0 && buf.last() != Some(&b'\n') {
+        let kind =
+            if read >= budget { io::ErrorKind::InvalidData } else { io::ErrorKind::UnexpectedEof };
+        return Err(io::Error::new(kind, "line too long or truncated"));
+    }
+    Ok(read)
+}
+
+/// One line of a chunked body's framing, without its line ending.
+fn framing_line(reader: &mut impl BufRead) -> io::Result<String> {
+    let mut line = Vec::new();
+    read_line_within(reader, &mut line, LINE_LIMIT)?;
+    Ok(String::from_utf8_lossy(&line).trim().to_string())
+}
+
 /// Read a request head, or `None` if the client closed the connection first.
 fn read_head(reader: &mut impl BufRead) -> io::Result<Option<Head>> {
     let mut raw = Vec::new();
     loop {
         let before = raw.len();
-        let read = reader.read_until(b'\n', &mut raw)?;
+        let budget = HEAD_LIMIT.saturating_sub(raw.len());
+        if budget == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "head too large"));
+        }
+        let read = read_line_within(reader, &mut raw, budget)?;
         if read == 0 {
             return if raw.is_empty() {
                 Ok(None)
@@ -310,9 +342,6 @@ fn read_head(reader: &mut impl BufRead) -> io::Result<Option<Head>> {
                 continue;
             }
             break;
-        }
-        if raw.len() > HEAD_LIMIT {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "head too large"));
         }
     }
     Head::parse(&String::from_utf8_lossy(&raw))
@@ -354,17 +383,27 @@ fn read_body(reader: &mut impl BufRead, head: &Head) -> Result<Vec<u8>, BodyErro
     let mut body = Vec::new();
     if head.has_token("transfer-encoding", "chunked") {
         loop {
-            let mut line = String::new();
-            reader.read_line(&mut line)?;
-            let size = line.trim().split(';').next().unwrap_or_default();
+            let line = framing_line(reader)?;
+            let size = line.split(';').next().unwrap_or_default();
             let size = u64::from_str_radix(size.trim(), 16)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
             if size == 0 {
-                // Trailers, up to the blank line.
+                // Trailers, up to the blank line, within the same budget as a
+                // head.
+                let mut trailers = 0;
                 loop {
-                    line.clear();
-                    if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+                    let mut line = Vec::new();
+                    let read = read_line_within(reader, &mut line, LINE_LIMIT)?;
+                    trailers += read;
+                    if read == 0 || line.iter().all(u8::is_ascii_whitespace) {
                         return Ok(body);
+                    }
+                    if trailers > HEAD_LIMIT {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "trailers too large",
+                        )
+                        .into());
                     }
                 }
             }
@@ -372,8 +411,7 @@ fn read_body(reader: &mut impl BufRead, head: &Head) -> Result<Vec<u8>, BodyErro
                 return Err(BodyError::TooLarge);
             }
             read_exactly(reader, size, &mut body)?;
-            line.clear();
-            reader.read_line(&mut line)?;
+            framing_line(reader)?;
         }
     }
     let length = declared_length(head).unwrap_or(0);
@@ -665,6 +703,12 @@ impl Dechunk {
                     let byte = bytes[0];
                     bytes = &bytes[1..];
                     if byte != b'\n' {
+                        // A size line is a few hex digits; anything this long
+                        // is not one, and the rest is not worth decoding.
+                        if self.line.len() >= LINE_LIMIT {
+                            self.state = ChunkState::Done;
+                            return;
+                        }
                         self.line.push(byte);
                         continue;
                     }
@@ -907,6 +951,46 @@ mod tests {
         let transcript = Transcript::new(std::env::temp_dir().join("llmctl-relay-413.jsonl"));
         serve(conn, 1, &transcript, &AtomicU64::new(0)).unwrap();
         assert!(client.join().unwrap().starts_with("HTTP/1.1 413 Payload Too Large"));
+    }
+
+    /// Regression: the head limit was checked only after a whole line had
+    /// arrived, so a line with no newline grew without bound.
+    #[test]
+    fn a_line_with_no_end_is_cut_off_at_the_limit() {
+        let endless = vec![b'a'; HEAD_LIMIT * 4];
+        let mut reader = BufReader::new(io::Cursor::new(&endless[..]));
+        let error = read_head(&mut reader).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // What was pulled from the input, the reader's own buffer included.
+        let pulled = reader.get_ref().position() as usize;
+        assert!(pulled <= HEAD_LIMIT + 8 * 1024, "pulled {pulled} bytes of one line");
+
+        // Many short header lines run into the same budget.
+        let mut many = b"POST / HTTP/1.1\r\n".to_vec();
+        for _ in 0..HEAD_LIMIT / 8 {
+            many.extend_from_slice(b"X: 1234\r\n");
+        }
+        assert!(read_head(&mut BufReader::new(&many[..])).is_err());
+
+        // The same goes for a chunked body's size and trailer lines.
+        let head = Head::parse("POST / HTTP/1.1\r\nTransfer-Encoding: chunked").unwrap();
+        let size_line = vec![b'1'; LINE_LIMIT * 4];
+        assert!(matches!(
+            read_body(&mut BufReader::new(&size_line[..]), &head),
+            Err(BodyError::Io(_))
+        ));
+        let mut trailer = b"0\r\n".to_vec();
+        trailer.extend(vec![b'x'; LINE_LIMIT * 4]);
+        assert!(matches!(
+            read_body(&mut BufReader::new(&trailer[..]), &head),
+            Err(BodyError::Io(_))
+        ));
+
+        // An ordinary head still reads, and a client that closes cleanly
+        // between requests is not an error.
+        let mut reader = BufReader::new(&b"\r\nGET /health HTTP/1.1\r\nHost: x\r\n\r\n"[..]);
+        assert_eq!(read_head(&mut reader).unwrap().unwrap().start, "GET /health HTTP/1.1");
+        assert!(read_head(&mut reader).unwrap().is_none());
     }
 
     #[test]
