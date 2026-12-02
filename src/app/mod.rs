@@ -177,8 +177,16 @@ pub enum SessionPane {
     Monitor,
     /// A live tail of the selected session's log.
     Log,
-    /// The requests a debug session recorded, read as conversations.
-    Debug,
+}
+
+/// One row of the Session Manager's Requests pane: a request a debug session
+/// recorded, by where it is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestRow {
+    /// Index into the session list.
+    pub session: usize,
+    /// Index into that session's recorded exchanges.
+    pub exchange: usize,
 }
 
 /// The top-level screen the UI is showing.
@@ -190,7 +198,7 @@ pub enum Screen {
     Sessions,
     /// A session's log tail.
     Logs,
-    /// A debug session's recorded requests, full screen.
+    /// The selected recorded request, full screen.
     Debug,
 }
 
@@ -1158,10 +1166,13 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => {
                 let any = self.async_job_count() > 0;
                 self.session_view.selection.select(any.then_some(0));
+                self.selection_moved();
             }
             KeyCode::Char('G') | KeyCode::End => {
                 self.session_view.select_last(self.async_job_count());
+                self.selection_moved();
             }
+            KeyCode::Tab => self.next_job_pane(),
             KeyCode::Char('x') => self.stop_async_job(false),
             KeyCode::Char('K') => self.stop_async_job(true),
             KeyCode::Char('R') => self.restart_async_job(),
@@ -1170,12 +1181,10 @@ impl App {
             KeyCode::Char('y') => self.yank_session_command(),
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => self.toggle_session_pane(),
             KeyCode::Char('h') | KeyCode::Left => self.session_view.pane = SessionPane::Monitor,
-            KeyCode::Char('L') if self.session_view.pane == SessionPane::Debug => self.open_debug(),
+            KeyCode::Char('L') if self.selected_request().is_some() => self.screen = Screen::Debug,
             KeyCode::Char('L') => self.open_logs(),
-            KeyCode::Char('[') if self.debug_shown() => self.step_exchange(-1),
-            KeyCode::Char(']') if self.debug_shown() => self.step_exchange(1),
-            KeyCode::PageUp if self.debug_shown() => self.scroll_debug(-10),
-            KeyCode::PageDown if self.debug_shown() => self.scroll_debug(10),
+            KeyCode::PageUp if self.selected_request().is_some() => self.scroll_debug(-10),
+            KeyCode::PageDown if self.selected_request().is_some() => self.scroll_debug(10),
             KeyCode::F(5) => {
                 self.sessions.rediscover();
                 self.sync_session_selection();
@@ -1229,57 +1238,30 @@ impl App {
             KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_debug(10),
             KeyCode::PageUp => self.scroll_debug(-10),
             KeyCode::Char('g') | KeyCode::Home => self.session_view.debug_back = usize::MAX,
-            KeyCode::Char('G') | KeyCode::End => {
-                // Back to following the newest request as it streams.
-                self.session_view.debug_pick = None;
-                self.session_view.debug_back = 0;
-            }
-            KeyCode::Char('[') => self.step_exchange(-1),
-            KeyCode::Char(']') => self.step_exchange(1),
+            KeyCode::Char('G') | KeyCode::End => self.session_view.debug_back = 0,
+            // Older is further down the list, newer further up.
+            KeyCode::Char('[') => self.step_request(1),
+            KeyCode::Char(']') => self.step_request(-1),
             _ => {}
         }
     }
 
-    /// Whether the Debug pane is what the column beside the list shows.
-    fn debug_shown(&self) -> bool {
-        self.session_view.pane == SessionPane::Debug
-            && self.session_view.detail_pane_visible
-            && self.selected_server_session().is_some_and(|s| s.debug.is_some())
-    }
-
-    /// Move to an older (`-1`) or newer (`1`) recorded request, showing it from
-    /// its top. Reaching the newest goes back to following it.
-    fn step_exchange(&mut self, delta: isize) {
-        let Some(log) = self.selected_server_session().and_then(|s| s.debug.as_ref()) else {
-            return;
-        };
-        let total = log.exchanges.len();
-        if total == 0 {
-            return;
-        }
-        let current = self
-            .session_view
-            .debug_pick
-            .as_ref()
-            .and_then(|id| log.exchanges.iter().position(|e| &e.id == id))
-            .unwrap_or(total - 1);
-        let next = current.saturating_add_signed(delta).min(total - 1);
-        self.session_view.debug_pick = (next + 1 < total).then(|| log.exchanges[next].id.clone());
-        self.session_view.debug_back = usize::MAX;
+    /// Move to the next (`1`, older) or previous (`-1`, newer) recorded
+    /// request without leaving the Requests pane.
+    fn step_request(&mut self, delta: isize) {
+        let Some(selected) = self.session_view.selection.selected() else { return };
+        let first = self.requests_start();
+        let rows = self.request_rows().len();
+        let Some(position) = selected.checked_sub(first).filter(|p| *p < rows) else { return };
+        let next = position.saturating_add_signed(delta).min(rows - 1);
+        self.session_view.selection.select(Some(first + next));
+        self.selection_moved();
     }
 
     /// Scroll the Debug view by `rows`, positive towards the end.
     fn scroll_debug(&mut self, rows: isize) {
         let back = self.session_view.debug_back.min(isize::MAX as usize) as isize - rows;
         self.session_view.debug_back = back.max(0) as usize;
-    }
-
-    /// Open the selected debug session's requests full screen (`L` from the
-    /// Debug pane).
-    fn open_debug(&mut self) {
-        if self.selected_server_session().is_some_and(|s| s.debug.is_some()) {
-            self.screen = Screen::Debug;
-        }
     }
 
     // --- Session manager / launch ------------------------------------------
@@ -1291,18 +1273,68 @@ impl App {
         self.sync_session_selection();
     }
 
-    /// Keep the session selection cursor within the bounds of the session list.
+    /// Keep the session selection cursor within the bounds of the session list,
+    /// and on the same recorded request as newer ones arrive above it.
     fn sync_session_selection(&mut self) {
+        if let Some(id) = self.session_view.request_anchor.clone()
+            && self.selected_request().is_some()
+        {
+            let first = self.requests_start();
+            let found = self.request_rows().iter().position(|row| {
+                self.sessions.sessions[row.session]
+                    .debug
+                    .as_ref()
+                    .is_some_and(|log| log.exchanges[row.exchange].id == id)
+            });
+            if let Some(position) = found {
+                self.session_view.selection.select(Some(first + position));
+            }
+        }
         self.session_view.sync_selection(self.async_job_count());
     }
 
     fn move_session(&mut self, delta: isize) {
         self.session_view.move_selection(delta, self.async_job_count());
-        // The scroll-back belongs to the log that was on screen, and the
-        // picked request to the session that recorded it.
+        self.selection_moved();
+    }
+
+    /// Bookkeeping after the cursor moved: the scroll-backs belong to whatever
+    /// was on screen, and a selected request is pinned by id so newer ones
+    /// arriving above it do not move the cursor — except the newest, which
+    /// the cursor follows, so a live session can be watched hands-free.
+    fn selection_moved(&mut self) {
         self.session_view.pane_log_back = 0;
-        self.session_view.debug_pick = None;
         self.session_view.debug_back = 0;
+        let start = self.requests_start();
+        self.session_view.request_anchor = match self.selected_request() {
+            Some(_) if self.session_view.selection.selected() == Some(start) => None,
+            Some(row) => self.sessions.sessions[row.session]
+                .debug
+                .as_ref()
+                .map(|log| log.exchanges[row.exchange].id.clone()),
+            None => None,
+        };
+    }
+
+    /// `Tab`: jump to the first row of the next pane that has any —
+    /// Sessions, Downloads, Requests, and round again.
+    fn next_job_pane(&mut self) {
+        let sessions = self.sessions.sessions.len();
+        let downloads = self.downloads.jobs.len();
+        let requests = self.request_rows().len();
+        let starts: Vec<usize> =
+            [(0, sessions), (sessions, downloads), (sessions + downloads, requests)]
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(start, _)| start)
+                .collect();
+        if starts.is_empty() {
+            return;
+        }
+        let current = self.session_view.selection.selected().unwrap_or(0);
+        let next = starts.iter().copied().find(|start| *start > current).unwrap_or(starts[0]);
+        self.session_view.selection.select(Some(next));
+        self.selection_moved();
     }
 
     /// The mouse wheel scrolls what the pointer is over: the browser's current
@@ -1334,7 +1366,9 @@ impl App {
         match self.screen {
             Screen::Browser if over(self.browser.current_area) => self.move_selection(delta),
             Screen::Browser => {}
-            Screen::Sessions if over(self.session_view.detail_area) && self.debug_shown() => {
+            Screen::Sessions
+                if over(self.session_view.detail_area) && self.selected_request().is_some() =>
+            {
                 self.scroll_debug(delta * WHEEL_ROWS)
             }
             Screen::Sessions if over(self.session_view.detail_area) => {
@@ -1804,8 +1838,51 @@ impl App {
         self.pending_benchmark = backend.bench_argv(&ctx);
     }
 
+    /// Rows in the Session Manager's one continuous selection: sessions, then
+    /// downloads, then recorded requests.
+    ///
+    /// Requests come last because new ones arrive at the top of their list:
+    /// anything ordered after them would shift under the cursor.
     pub fn async_job_count(&self) -> usize {
+        self.requests_start() + self.request_rows().len()
+    }
+
+    fn requests_start(&self) -> usize {
         self.sessions.sessions.len() + self.downloads.jobs.len()
+    }
+
+    /// Every request the debug sessions recorded, newest first, across
+    /// sessions running or stopped. Each session keeps its last hundred.
+    pub fn request_rows(&self) -> Vec<RequestRow> {
+        let mut rows: Vec<(u64, RequestRow)> = self
+            .sessions
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(session, s)| Some((session, s.debug.as_ref()?)))
+            .flat_map(|(session, log)| {
+                log.exchanges
+                    .iter()
+                    .enumerate()
+                    .map(move |(exchange, e)| (e.at_ms, RequestRow { session, exchange }))
+            })
+            .collect();
+        // Stable, so requests in the same millisecond keep their order.
+        rows.sort_by_key(|(at_ms, _)| std::cmp::Reverse(*at_ms));
+        rows.into_iter().map(|(_, row)| row).collect()
+    }
+
+    /// The selected recorded request with the session that recorded it.
+    pub fn selected_exchange(&self) -> Option<(&session::Session, &session::debug::Exchange)> {
+        let row = self.selected_request()?;
+        let session = self.sessions.sessions.get(row.session)?;
+        Some((session, session.debug.as_ref()?.exchanges.get(row.exchange)?))
+    }
+
+    /// The selected recorded request, if the cursor is on one.
+    pub fn selected_request(&self) -> Option<RequestRow> {
+        let index = self.session_view.selection.selected()?.checked_sub(self.requests_start())?;
+        self.request_rows().get(index).copied()
     }
 
     fn selected_server_index(&self) -> Option<usize> {
@@ -1935,14 +2012,9 @@ impl App {
             self.open_logs();
             return;
         }
-        // A recording session has a third view; the others swap between two.
-        let recording = self.selected_server_session().is_some_and(|s| s.debug.is_some());
         self.session_view.pane = match self.session_view.pane {
             SessionPane::Monitor => SessionPane::Log,
-            SessionPane::Log if recording => SessionPane::Debug,
-            // Left on Debug by a session that records; this one shows Monitor.
-            SessionPane::Debug if !recording => SessionPane::Log,
-            SessionPane::Log | SessionPane::Debug => SessionPane::Monitor,
+            SessionPane::Log => SessionPane::Monitor,
         };
         self.session_view.pane_log_back = 0;
     }
@@ -4235,6 +4307,112 @@ mod tests {
 
     /// The wheel scrolls what the pointer is over: the Log pane beside the
     /// list scrolls back, the list moves between sessions (and leaves the
+    /// Requests from every recording session share one list, newest first,
+    /// after the sessions; the cursor follows the newest from the top and
+    /// stays put on an older one as more arrive.
+    #[test]
+    fn recorded_requests_list_newest_first_and_keep_the_cursor_steady() {
+        use crate::relay::transcript::Event;
+        use crate::session::debug::DebugLog;
+        use crate::session::record::SessionRecord;
+        use crate::session::{Session, SessionStatus};
+
+        let stamp =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("llmctl-requests-{stamp}"));
+        let paths = Paths {
+            config_file: root.join("config.toml"),
+            models_dir: root.join("models"),
+            state_dir: root.join("state"),
+            cache_dir: root.join("cache"),
+            log_dir: root.join("logs"),
+            sessions_dir: root.join("sessions"),
+        };
+        paths.ensure_dirs().unwrap();
+        let mut app = App::with_runtimes(Config::default(), paths, vec![], |paths| {
+            SessionManager::without_supervisor(paths.sessions_dir.clone(), paths.log_dir.clone())
+        });
+        for id in ["a", "b", "plain"] {
+            let mut session = Session::probe(
+                SessionRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    runtime: "llama.cpp".into(),
+                    model: "m".into(),
+                    model_path: "m".into(),
+                    profile: "Default".into(),
+                    size_bytes: None,
+                    device: None,
+                    pid: -1,
+                    host: "127.0.0.1".into(),
+                    port: 8000,
+                    command: vec![],
+                    health_path: "/health".into(),
+                    log_file: Default::default(),
+                    download: None,
+                    started_unix: 0,
+                    relay: None,
+                },
+                SessionStatus::Running,
+                Default::default(),
+            );
+            if id != "plain" {
+                session.debug = Some(DebugLog::default());
+            }
+            app.sessions.sessions.push(session);
+        }
+        let record = |app: &mut App, session: usize, id: &str, at_ms: u64| {
+            let log = app.sessions.sessions[session].debug.as_mut().unwrap();
+            log.apply(Event::Request {
+                id: id.into(),
+                at_ms,
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                body: serde_json::json!({}),
+            });
+        };
+        record(&mut app, 0, "a1", 10);
+        record(&mut app, 1, "b1", 20);
+        record(&mut app, 0, "a2", 30);
+        app.screen = Screen::Sessions;
+
+        let ids = |app: &App| -> Vec<String> {
+            app.request_rows()
+                .iter()
+                .map(|row| {
+                    let log = app.sessions.sessions[row.session].debug.as_ref().unwrap();
+                    log.exchanges[row.exchange].id.clone()
+                })
+                .collect()
+        };
+        assert_eq!(ids(&app), ["a2", "b1", "a1"], "across sessions, newest first");
+        assert_eq!(app.async_job_count(), 3 + 3, "requests follow the sessions");
+
+        // Tab: sessions → requests (no downloads) → sessions.
+        app.session_view.selection.select(Some(1));
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(app.session_view.selection.selected(), Some(3));
+        assert_eq!(app.selected_exchange().map(|(_, e)| e.id.as_str()), Some("a2"));
+
+        // On the newest, a newer one is followed.
+        record(&mut app, 1, "b2", 40);
+        app.sync_session_selection();
+        assert_eq!(app.selected_exchange().map(|(_, e)| e.id.as_str()), Some("b2"));
+
+        // On an older one, the cursor stays with it.
+        app.on_key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(app.selected_exchange().map(|(_, e)| e.id.as_str()), Some("a2"));
+        record(&mut app, 0, "a3", 50);
+        app.sync_session_selection();
+        assert_eq!(app.selected_exchange().map(|(_, e)| e.id.as_str()), Some("a2"));
+        assert_eq!(app.selected_server_session().map(|s| s.record.id.as_str()), None);
+
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(app.session_view.selection.selected(), Some(0), "and round again");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// scroll-back behind), and an open popup takes nothing.
     #[test]
     fn the_mouse_wheel_scrolls_what_the_pointer_is_over() {

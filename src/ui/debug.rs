@@ -7,7 +7,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Paragraph};
 use serde_json::Value;
@@ -306,11 +306,11 @@ pub(super) fn exchange_rows(exchange: &Exchange, width: usize) -> Vec<Line<'stat
 }
 
 /// The exchange's one-line summary, above its turns.
-fn header(exchange: &Exchange, position: usize, total: usize, now_ms: u64) -> Line<'static> {
+fn header(exchange: &Exchange, model: &str, now_ms: u64) -> Line<'static> {
     let dim = Style::default().fg(Color::DarkGray);
     let mut spans = vec![
-        Span::styled(format!("‹ {position}/{total} › "), dim),
         Span::raw(format!("{} ", clock(exchange.at_ms))),
+        Span::styled(format!("{model} "), Style::default().fg(Color::Cyan)),
         Span::styled(format!("{} ", exchange.path), dim),
     ];
     match exchange.status {
@@ -384,57 +384,23 @@ pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// Draw the Debug view of `session` into `area`: the exchange picked by id (the
-/// newest if none is), scrolled `back` rows up from its end. Returns `back`
-/// clamped to what the exchange holds.
+/// Draw a recorded request into `area`, scrolled `back` rows up from its end.
+/// Returns `back` clamped to what the request holds.
 pub(super) fn render(
     frame: &mut Frame,
     area: Rect,
     block: Block<'static>,
-    session: Option<&Session>,
-    pick: Option<&str>,
+    request: Option<(&Session, &Exchange)>,
     back: usize,
 ) -> usize {
-    let inner = block.inner(area);
-    let width = usize::from(inner.width);
-    let height = usize::from(inner.height);
-    let placeholder = |frame: &mut Frame, block: Block<'static>, text: String| {
-        let rows: Vec<Line> = wrap(&text, width).into_iter().map(|r| Line::from(r.dim())).collect();
-        frame.render_widget(Paragraph::new(Text::from(rows)).block(block), area);
-    };
-    let Some(session) = session else {
+    let Some((session, exchange)) = request else {
         frame.render_widget(block, area);
         return 0;
     };
-    let Some(log) = session.debug.as_ref() else {
-        placeholder(
-            frame,
-            block,
-            "This session is not recording. Set the profile's debug option to on and start \
-             it again to see its requests here."
-                .into(),
-        );
-        return 0;
-    };
-    let total = log.exchanges.len();
-    let index = pick
-        .and_then(|id| log.exchanges.iter().position(|e| e.id == id))
-        .unwrap_or(total.saturating_sub(1));
-    let Some(exchange) = log.exchanges.get(index) else {
-        placeholder(
-            frame,
-            block,
-            format!("No requests yet. Point a client at {}.", session.record.endpoint()),
-        );
-        return 0;
-    };
-
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let mut lines = vec![header(exchange, index + 1, total, now_ms)];
-    let body_height = height.saturating_sub(1);
+    let inner = block.inner(area);
+    let width = usize::from(inner.width);
+    let body_height = usize::from(inner.height).saturating_sub(1);
+    let mut lines = vec![header(exchange, &session.record.name, now_ms())];
     let rows = exchange_rows(exchange, width);
     let back = back.min(rows.len().saturating_sub(body_height));
     let end = rows.len() - back;
@@ -450,6 +416,90 @@ pub(super) fn render(
     }
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
     back
+}
+
+pub(super) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// What a request is about, in a few words: the last thing the client said —
+/// a user message, a tool result, or a prompt.
+pub(super) fn gist(exchange: &Exchange) -> String {
+    let turns = request_turns(&exchange.request);
+    let last = turns
+        .iter()
+        .rev()
+        .find(|turn| matches!(turn.speaker, Speaker::User | Speaker::Tool | Speaker::Prompt));
+    let Some(turn) = last else { return String::new() };
+    let text = turn.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if turn.speaker == Speaker::Tool { format!("← {text}") } else { text }
+}
+
+/// One row of the Requests pane: status, time, model, what was asked, and
+/// how long it took — or the status code, when it failed.
+pub(super) fn request_line(
+    model: &str,
+    exchange: &Exchange,
+    model_width: usize,
+    width: usize,
+    now_ms: u64,
+) -> Line<'static> {
+    let (glyph, color, tail) = match exchange.status {
+        None => {
+            let secs = now_ms.saturating_sub(exchange.at_ms) / 1000;
+            ("▶", Color::Green, format!("{secs}s"))
+        }
+        Some(status) if (200..300).contains(&status) && exchange.error.is_none() => {
+            let secs = exchange.elapsed_ms.unwrap_or(0) as f64 / 1000.0;
+            ("✓", Color::DarkGray, format!("{secs:.1}s"))
+        }
+        Some(status) => ("✖", Color::Red, status.to_string()),
+    };
+    let model = pad(&truncate(model, model_width), model_width);
+    // Glyph, time, model, gaps, and a column clear of the pane's border.
+    let fixed = 2 + 8 + 2 + model_width + 2 + 2 + tail.width() + 1;
+    let room = width.saturating_sub(fixed);
+    let gist = pad(&truncate(&gist(exchange), room), room);
+    let dim = Style::default().fg(Color::DarkGray);
+    Line::from(vec![
+        Span::styled(format!("{glyph} "), Style::default().fg(color)),
+        Span::styled(clock(exchange.at_ms), dim),
+        Span::raw("  "),
+        Span::styled(model, Style::default().fg(Color::Cyan)),
+        Span::raw("  "),
+        Span::raw(gist),
+        Span::raw("  "),
+        Span::styled(tail, Style::default().fg(color)),
+        Span::raw(" "),
+    ])
+}
+
+/// `text` cut to `width` columns, with `…` marking the cut.
+fn truncate(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let cell = c.width().unwrap_or(0);
+        if used + cell + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += cell;
+    }
+    if width > 0 {
+        out.push('…');
+    }
+    out
+}
+
+fn pad(text: &str, width: usize) -> String {
+    format!("{text}{}", " ".repeat(width.saturating_sub(text.width())))
 }
 
 #[cfg(test)]
@@ -568,8 +618,38 @@ mod tests {
             assert!(row.width() <= 20, "{row:?}");
         }
         let text: String =
-            header(&done, 3, 12, 0).spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(text.starts_with("‹ 3/12 › "), "{text}");
-        assert!(text.contains("/v1/chat/completions ✓ 200 · 1.5s · 30→119 tok"), "{text}");
+            header(&done, "gemma", 0).spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains(" gemma /v1/chat/completions ✓ 200 · 1.5s · 30→119 tok"), "{text}");
+    }
+
+    #[test]
+    fn a_request_row_names_what_was_asked_and_fits_its_width() {
+        let body = json!({"messages":[
+            {"role":"system","content":"S"},
+            {"role":"user","content":"What is\n 17*3?   Think first."}]});
+        let done = exchange(body, Reply::default(), Some(200));
+        assert_eq!(gist(&done), "What is 17*3? Think first.");
+        for width in [40, 50, 80] {
+            let line = request_line("gemma-4-e4b-it", &done, 10, width, 0);
+            assert_eq!(line.width(), width, "width {width}");
+        }
+        let text: String = request_line("gemma", &done, 6, 60, 0)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(text.starts_with("✓ "), "{text}");
+        assert!(text.contains("gemma   What is 17*3?"), "{text}");
+        assert!(text.trim_end().ends_with("1.5s"), "{text}");
+
+        let tool = exchange(
+            json!({"messages":[{"role":"tool","content":"sunny"}]}),
+            Reply::default(),
+            Some(499),
+        );
+        assert_eq!(gist(&tool), "← sunny");
+        let text: String =
+            request_line("m", &tool, 1, 40, 0).spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.starts_with("✖ ") && text.trim_end().ends_with("499"), "{text}");
     }
 }

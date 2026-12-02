@@ -353,9 +353,10 @@ progress at least every 250 ms so slow links chart smoothly. See ADR-021.
 
 An opt-in per-profile `debug` option records every generation request a
 session serves through a detached `llmctl relay` on the public port (ADR-022).
-The Session Manager's pane gains a Debug view (`l` cycles Monitor → Log →
-Debug): each request as a conversation, reasoning dimmed, the answer and tool
-calls, streaming live; `[`/`]` step through requests, `L` full screen.
+A Requests pane below Downloads lists every recorded request across sessions,
+newest first; selecting one shows it beside the list as a conversation —
+reasoning dimmed, the answer and tool calls, streaming live — and `L` opens it
+full screen. `Tab` jumps between panes.
 
 ## Next (post-v0.3.1)
 
@@ -402,8 +403,9 @@ the sixth. Hardware is left to nvtop and btop.
       a per-second history, and a progress bar (v0.5.2)
 - [x] Debug view: recorded requests as conversations, via an opt-in relay
       (ADR-022)
-- [ ] Debug follow-ups: live tool-call arguments, search across recorded
-      requests, copy a request as `curl`, a requests list beside the view
+- [x] A Requests pane across all recording sessions (ADR-022, revised)
+- [ ] Debug follow-ups: live tool-call arguments, search or a per-model filter
+      across recorded requests, copy a request as `curl`
 
 Ideas for the Monitor's lower half, each for its own branch. Checked against
 real llama.cpp logs (build 620d222, 2026-10-26). The server logs at

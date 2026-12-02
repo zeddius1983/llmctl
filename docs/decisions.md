@@ -1281,10 +1281,32 @@ a recording relay in front of the server.
   dialect by its fields rather than by the endpoint. Over 32 MB the file is
   rotated to `.1`; the Debug pane reads the newest 8 MB and keeps 100 requests.
   Restarts append to the same transcript; removing the session deletes it.
-- *The view.* `l` cycles Monitor → Log → Debug for a recording session. One
-  request at a time as turns (settings line, system/user/assistant/tool,
-  thinking dimmed, answer, tool calls, finish reason), following the newest and
-  its streaming tail until `[`/`]` picks another. `L` opens it full screen.
+- *The view (revised 2026-12-02).* A recorded request is shown as turns:
+  settings line, system/user/assistant/tool, thinking dimmed, answer, tool
+  calls, finish reason, following its streaming tail. The first cut put this in
+  a third per-session tab (`l` cycling Monitor → Log → Debug) with `[`/`]` to
+  step between requests; finding a request that way was the hard part. It is
+  now a **Requests** pane in the jobs column, below Downloads:
+  - *Across sessions.* One list, newest first, of every recording session's
+    requests, running or stopped (a stopped session's transcript lasts until
+    `d`). The selection is shared with Sessions and Downloads, so while it is on
+    a request no session is selected and a per-session filter would have
+    nothing to follow; one timeline also suits an agent using two models. Each
+    row: status glyph, time, model, the last thing the client said (user
+    message, tool result, or prompt), and duration — or the status code on
+    failure. Recording sessions are marked `⏺` in the session list.
+  - *Order and the cursor.* The shared selection runs Sessions, Downloads, then
+    Requests. Requests come last because new ones arrive at the top of their
+    list, and anything ordered after them would shift under the cursor; the
+    pane is drawn last too. A selected request is pinned by id as newer ones
+    arrive, except the newest, which the cursor follows, so a live session can
+    be watched hands-free. `Tab` jumps to the next pane with rows.
+  - *Layout.* Without a recording session nothing changes (Sessions 70%,
+    Downloads 30%). With one: Sessions 40%, Downloads sized to their rows (3 to
+    8), Requests the rest.
+  - Selecting a request puts it in the column beside the list, titled ` Debug `;
+    `PgUp`/`PgDn` and the wheel scroll it, and `L` opens it full screen, where
+    `[`/`]` move to older and newer requests.
 
 **Consequences:** One extra process and one loopback hop per debug session; the
 hop costs far less than a token. The session command `y` yanks is the server's,

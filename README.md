@@ -160,9 +160,9 @@ overlay.
 | `t` | Session manager |
 | `x` / `K` | Stop / kill a server; cancel a download |
 | `R` | Restart a server or resume a download |
-| `l` / `→` | Cycle the pane beside the list: Monitor, Log, and Debug for a recording session |
-| `L` | View the log (or, from Debug, the recorded requests) full screen |
-| `[` / `]` | Debug: older / newer recorded request |
+| `l` / `→` | Tail the session's log beside the list (again for the Monitor) |
+| `L` | View the log — or the selected recorded request — full screen |
+| `Tab` | Jump between Sessions, Downloads and Requests |
 | `c` | Copy endpoint |
 | **General** | |
 | `F5` | Rescan / reload |
@@ -183,8 +183,7 @@ finished request.
 
 Beside the list, the **Monitor** shows the selected session live. The pane's
 title, ` Monitor │ Log `, highlights the view on screen, and `l` switches
-between them; a session started with `debug: on` adds a third view, **Debug**
-(see below).
+between them.
 
 - **Header.** One line: status, endpoint, model with its context size, and
   uptime (`● Running · http://127.0.0.1:8000/v1 · gemma-4-e4b 16K · 38m 32s`).
@@ -206,13 +205,20 @@ Machine-wide figures (GPU, VRAM, RAM) are left to `nvtop` and `btop`.
 Set a profile's `debug` option to `on` and the session records every
 generation request — OpenAI chat and text completions, llama.cpp's
 `/completion`, Anthropic `/v1/messages`, and OpenAI `/v1/responses` — with the
-reply the model gave. The **Debug** view beside the list shows one request at a
-time as a conversation: the request's settings (model, sampling, tools), then
-each `system` / `user` / `assistant` / `tool` turn, the model's **thinking**
-(dimmed), its answer, and any tool calls. A request in progress streams in as it
-is generated. `[` and `]` step through older and newer requests, `PgUp`/`PgDn`
-or the wheel scroll, and `L` opens the view full screen (`G` there goes back to
-following the newest request).
+reply the model gave. Such sessions are marked `⏺` in the list, and a
+**Requests** pane appears below Downloads: every recorded request across all
+sessions, running or stopped, newest first — status (`▶` generating, `✓` done,
+`✖` failed or cancelled), time, model, the last thing the client said, and how
+long it took. Each session keeps its last hundred.
+
+Select a request and the column beside the list shows it as a conversation:
+the request's settings (model, sampling, tools), then each `system` / `user` /
+`assistant` / `tool` turn, the model's **thinking** (dimmed), its answer, and
+any tool calls. A request in progress streams in as it is generated. On the
+newest request the cursor follows new ones as they arrive; on an older one it
+stays put. `PgUp`/`PgDn` or the wheel scroll the conversation, `Tab` jumps
+between panes, and `L` opens it full screen, where `[`/`]` step to older and
+newer requests.
 
 Neither runtime logs the messages it is sent, so llmctl puts a small relay on
 the session's port — the same `llmctl` binary, detached like the server — and
