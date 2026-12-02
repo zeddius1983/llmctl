@@ -237,12 +237,22 @@ impl Transcript {
             *slot = None;
         }
         if slot.is_none() || !self.path.exists() {
-            *slot = File::options().create(true).append(true).open(&self.path).ok();
+            *slot = open_private(&self.path).ok();
         }
         if let Some(file) = slot.as_mut() {
             let _ = file.write_all(&line);
         }
     }
+}
+
+/// Open a file for appending that only its owner can read: a transcript holds
+/// whole conversations. `mode` applies only when the file is created, so one
+/// left by an older llmctl is narrowed as well.
+pub fn open_private(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = File::options().create(true).append(true).mode(0o600).open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
 }
 
 /// Where a full transcript is moved to.
@@ -998,6 +1008,32 @@ mod tests {
         let mut reader = BufReader::new(&b"\r\nGET /health HTTP/1.1\r\nHost: x\r\n\r\n"[..]);
         assert_eq!(read_head(&mut reader).unwrap().unwrap().start, "GET /health HTTP/1.1");
         assert!(read_head(&mut reader).unwrap().is_none());
+    }
+
+    /// Regression: transcripts were created under the umask, typically
+    /// readable by every local user.
+    #[test]
+    fn transcripts_are_readable_by_their_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("llmctl-relay-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let fresh = dir.join("fresh.jsonl");
+        Transcript::new(fresh.clone()).write(&Event::Delta {
+            id: "1".into(),
+            reasoning: String::new(),
+            content: "x".into(),
+        });
+        assert_eq!(mode(&fresh), 0o600);
+
+        // One an older llmctl left world-readable is narrowed on open.
+        let old = dir.join("old.jsonl");
+        std::fs::write(&old, b"").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open_private(&old).unwrap();
+        assert_eq!(mode(&old), 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

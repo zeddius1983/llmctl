@@ -77,33 +77,60 @@ pub fn records(method: &str, path: &str) -> bool {
             .any(|suffix| path.ends_with(suffix))
 }
 
-/// Strings longer than this that look like encoded binary are replaced by a
-/// note of their size: an attached image would otherwise put megabytes of
-/// base64 in the transcript and nothing anyone can read.
+/// Encoded payloads longer than this are replaced by a note of their size: an
+/// attached image would otherwise put megabytes of base64 in the transcript
+/// and nothing anyone can read.
 const BINARY_FLOOR: usize = 4096;
 
-/// Replace encoded binary (images, audio) in a request body with a short note.
+/// The members the API dialects carry raw base64 in: Anthropic's
+/// `source.data` and OpenAI's `input_audio.data`, and the responses API's
+/// `file_data`. Images elsewhere arrive as `data:` URLs.
+const PAYLOAD_KEYS: [&str; 2] = ["data", "file_data"];
+
+/// Replace encoded binary (images, audio, files) in a request body with a
+/// short note.
 ///
-/// "Looks like binary" is a long string whose first few hundred characters hold
-/// no whitespace: a data URL or bare base64. Prose, code and JSON always have
-/// some.
+/// Only where binary is actually carried: a `data:` URL with base64 content,
+/// or a [`PAYLOAD_KEYS`] member that is base64 through and through. Text is
+/// never taken for binary by its looks — minified JSON or code has no spaces
+/// either, and a transcript that silently dropped what the model was sent
+/// would be worse than a large one.
 pub fn elide_binary(value: &mut Value) {
+    elide_in(value, None);
+}
+
+fn elide_in(value: &mut Value, key: Option<&str>) {
     match value {
         Value::String(text) if text.len() > BINARY_FLOOR => {
-            let head: String = text.chars().take(256).collect();
-            if !head.chars().any(char::is_whitespace) {
-                let kind = if text.starts_with("data:") {
-                    text.split([';', ',']).next().unwrap_or("data:").trim_start_matches("data:")
-                } else {
-                    "binary"
-                };
+            let note = if let Some(url) = text.strip_prefix("data:")
+                && let Some((kind, _)) = url.split_once(";base64,")
+            {
+                Some(kind.split(';').next().unwrap_or(kind).to_string())
+            } else if key.is_some_and(|key| PAYLOAD_KEYS.contains(&key)) && is_base64(text) {
+                Some("binary".to_string())
+            } else {
+                None
+            };
+            if let Some(kind) = note {
                 *text = format!("[{} KB of {kind}]", text.len().div_ceil(1024));
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(elide_binary),
-        Value::Object(map) => map.values_mut().for_each(elide_binary),
+        Value::Array(items) => items.iter_mut().for_each(|item| elide_in(item, None)),
+        Value::Object(map) => {
+            for (key, member) in map.iter_mut() {
+                elide_in(member, Some(key));
+            }
+        }
         _ => {}
     }
+}
+
+/// Whether `text` is entirely base64 (standard or URL-safe alphabet, padding,
+/// and line breaks).
+fn is_base64(text: &str) -> bool {
+    text.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_' | b'\n' | b'\r')
+    })
 }
 
 /// Builds a [`Reply`] from a response, chunk by chunk or all at once, and hands
@@ -692,6 +719,32 @@ mod tests {
         let parts = &body["messages"][0]["content"];
         assert_eq!(parts[0]["image_url"]["url"], "[10 KB of image/png]");
         assert_eq!(parts[1]["text"], prose);
+    }
+
+    /// Regression: any long string without early whitespace was taken for
+    /// binary, so minified JSON and code vanished from the transcript.
+    #[test]
+    fn only_real_payloads_are_elided() {
+        let base64 = "QUJD".repeat(2_000);
+        let minified = format!("{{\"rows\":[{}]}}", "{\"id\":1,\"v\":\"x\"},".repeat(400));
+        let mut body = json!({
+            "messages":[
+                {"role":"tool","content": minified.clone()},
+                {"role":"user","content":[
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data": base64.clone()}},
+                    {"type":"input_audio","input_audio":{"data": base64.clone(),"format":"wav"}},
+                    {"type":"text","text": base64.clone()}]}]});
+        elide_binary(&mut body);
+        let messages = &body["messages"];
+        assert_eq!(messages[0]["content"], minified, "minified JSON is text");
+        assert_eq!(messages[1]["content"][0]["source"]["data"], "[8 KB of binary]");
+        assert_eq!(messages[1]["content"][1]["input_audio"]["data"], "[8 KB of binary]");
+        assert_eq!(messages[1]["content"][2]["text"], base64, "text is text, however it looks");
+
+        // A `data` member that is not base64 is someone's data, not a payload.
+        let mut body = json!({"data": "word ".repeat(2_000)});
+        elide_binary(&mut body);
+        assert_eq!(body["data"], "word ".repeat(2_000));
     }
 
     #[test]

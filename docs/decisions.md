@@ -1281,7 +1281,8 @@ a recording relay in front of the server.
 - *What is recorded.* POSTs to `…/chat/completions`, `…/completions`,
   `/completion`, `…/messages` and `…/responses`; everything else passes through
   unrecorded. The transcript is JSONL: a `request` event (body as JSON, with
-  long whitespace-free strings — data URLs, base64 — elided to their size), a
+  encoded payloads elided to their size — base64 `data:` URLs, and base64
+  `data`/`file_data` members; text is never judged binary by its looks), a
   `delta` event at most every 200 ms while a reply streams, and a `reply` event
   with the whole reply, status, time and error. `Assembler` recognizes each API
   dialect by its fields rather than by the endpoint. Over 32 MB the file is
@@ -1321,5 +1322,8 @@ a recording relay in front of the server.
 hop costs far less than a token. The session command `y` yanks is the server's,
 on its private port. Every recorded conversation is on disk in clear text,
 which is why the option is off by default and the file goes with the session.
+Transcripts and session logs (FastFlowLM logs request bodies) are created
+owner-only (`0600`, existing files narrowed on open), and the log directory is
+set to `0700` at startup, whatever the umask.
 Follow-ups: tool-call arguments stream only at the end of a reply, and there is
 no search across requests or "copy as curl" yet.

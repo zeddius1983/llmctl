@@ -212,6 +212,12 @@ impl Paths {
         {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
+        // Session logs and debug transcripts hold prompts and replies; their
+        // directory is the owner's alone, whatever the umask made it.
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&self.log_dir, private)
+            .with_context(|| format!("restricting {}", self.log_dir.display()))?;
         Ok(())
     }
 }
