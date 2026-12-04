@@ -37,3 +37,5 @@ ureq = { version = "2.12", features = ["json"] }
 # in them have to be measured and padded in terminal columns rather than in
 # `char`s — a CJK profile name is twice as wide as it is long.
 unicode-width = "0.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "http2", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

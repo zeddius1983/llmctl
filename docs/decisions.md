@@ -1330,3 +1330,51 @@ owner-only (`0600`, existing files narrowed on open), and the log directory is
 set to `0700` at startup, whatever the umask.
 Follow-ups: tool-call arguments stream only at the end of a reply, and there is
 no search across requests or "copy as curl" yet.
+
+## ADR-023: Hub downloads use parallel ranges over HTTP/2
+
+**Status:** Accepted (2026-12-04).
+
+**Context:** Model downloads ran at about 1 MB/s on a link that carries far
+more. Measured on 2026-12-04 from a machine whose traffic leaves through a
+VLESS/Vision proxy tunnel: one HTTP/1.1 stream from the Hub's CloudFront CDN ran
+at 0.5–1 MB/s, while one HTTP/2 stream from the same edge ran at 6–7 MB/s.
+HTTP/1.1 was fast from the tunnel's far end and from the ISP directly, so the
+tunnel is what slows it. ureq 2.x speaks only HTTP/1.1. Separately, a single
+stream of either kind is held to whatever its CDN edge gives, and edges varied
+from 1 to 8 MB/s between requests.
+
+**Decision:**
+- *HTTP/2 for transfers.* `hf::download_file` fetches through reqwest's blocking
+  client (`http2`, `rustls-no-provider`), with `ring` installed as the rustls
+  crypto provider: ureq already links it, and reqwest's default aws-lc-rs added
+  ~5 MB to the binary. Its blocking `timeout` bounds each read, so it
+  keeps the 120 s stall detection. The small API calls (`tree`, the catalog)
+  stay on ureq: they are not throughput-bound, and moving them gains nothing.
+  reqwest runs a tokio runtime on a thread of its own; nothing else in llmctl
+  becomes async (ADR-007 relaxed).
+- *Parallel ranges.* A file of at least 64 MiB is fetched as up to four byte
+  ranges (each at least 32 MiB), each with its own client and so its own
+  connection. The first range grows the scratch file the caller gave; every
+  other range grows a side piece `<scratch>.from-<offset>`. The pieces are
+  appended in order once all are in. The scratch file's length therefore only
+  ever counts real bytes from offset zero, and the callers' existing rule —
+  "the scratch file has the expected size, so it is complete" — still holds.
+- *Resume.* The offset in each piece's name is the whole record of the split: a
+  resume keeps the earlier boundaries, asks only for each range's missing
+  bytes, and first appends any piece that already continues the scratch file
+  (one appended before a crash but never deleted is dropped, one that overlaps
+  is trimmed).
+- *Fallback.* A ranged request answered with 200 means the server ignores
+  `Range`; the pieces are deleted and the file is fetched as one stream, as
+  before.
+- Callers count progress with `hf::partial_bytes` (the scratch file plus its
+  pieces), and delete or protect the pieces wherever they delete or protect the
+  scratch file.
+
+**Consequences:** On the measured path a 1.6 GB GGUF went from ~1 MB/s (21–31
+min) to 8.6 MB/s on average (3 min), byte-identical by SHA-256. Merging copies
+the pieces once at the end, a few seconds of disk work per gigabyte. reqwest
+(hyper, h2, tokio) grows the release binary from 7.9 MB to 10.1 MB, and a second
+HTTP client sits beside ureq. The stream count is a constant, not a config option, until
+something needs it tuned.
