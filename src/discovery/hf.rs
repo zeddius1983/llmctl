@@ -244,7 +244,11 @@ fn file_len(path: &Path) -> u64 {
 /// delete each once its bytes are in. A piece that `dest` already covers —
 /// appended before a crash, never deleted — is dropped; one that overlaps it is
 /// appended from where `dest` ends. Stops at the first gap.
-fn merge_pieces(dest: &Path) -> Result<()> {
+///
+/// Also how a caller finishes a transfer that was interrupted after every
+/// range was written but before the pieces were appended: merging alone makes
+/// `dest` whole, with nothing left to fetch.
+pub fn merge_pieces(dest: &Path) -> Result<()> {
     for (start, path) in pieces(dest) {
         let have = file_len(dest);
         if start > have {
@@ -341,6 +345,13 @@ fn download_url(request: DownloadRequest<'_>, mut progress: impl FnMut(u64, u64)
             .with_context(|| format!("creating download directory {}", parent.display()))?;
     }
     merge_pieces(dest)?;
+    // Every range landed before an interruption kept the pieces from being
+    // appended: merging made `dest` whole, so there is nothing to fetch.
+    if expected_bytes > 0 && file_len(dest) == expected_bytes {
+        remove_partial_pieces(dest);
+        progress(expected_bytes, expected_bytes);
+        return Ok(true);
+    }
 
     let mut ranges = plan_ranges(dest, expected_bytes, split);
     if ranges.len() > 1 {
@@ -788,6 +799,43 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn fully_written_pieces_finish_without_a_request() {
+        // A port nothing listens on: any request would fail the download.
+        let url = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/model", listener.local_addr().unwrap())
+        };
+        let root = scratch_dir("merged-only");
+        let dest = root.join("model.gguf.part");
+        std::fs::write(&dest, b"hello ").unwrap();
+        std::fs::write(piece_path(&dest, 6), b"world!").unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut reported = Vec::new();
+
+        let completed = download_url(
+            DownloadRequest {
+                repo: "owner/repo",
+                revision: "main",
+                file: "model.gguf",
+                url: &url,
+                dest: &dest,
+                expected_bytes: 12,
+                cancelled: &cancelled,
+                retry: RetryPolicy { attempts: 1, initial_delay: Duration::ZERO },
+                split: Split::DOWNLOAD,
+            },
+            |done, total| reported.push((done, total)),
+        )
+        .unwrap();
+
+        assert!(completed);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello world!");
+        assert!(partial_pieces(&dest).is_empty());
+        assert_eq!(reported, [(12, 12)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn scratch_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "llmctl-hf-{tag}-{}-{}",
@@ -1009,6 +1057,25 @@ mod tests {
         assert_eq!(partial_pieces(&dest), [piece_path(&dest, 10)]);
         assert_eq!(partial_bytes(&dest, 12), 10);
         remove_partial_pieces(&dest);
+        assert!(partial_pieces(&dest).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merging_completes_a_transfer_interrupted_after_every_range_landed() {
+        let root = scratch_dir("merge-complete");
+        let dest = root.join("f.part");
+        // Every range written, none appended yet: progress reads full, `dest`
+        // does not, and merging alone has to make it whole.
+        std::fs::write(&dest, b"hello ").unwrap();
+        std::fs::write(piece_path(&dest, 6), b"wor").unwrap();
+        std::fs::write(piece_path(&dest, 9), b"ld!").unwrap();
+        assert_eq!(partial_bytes(&dest, 12), 12);
+        assert_eq!(file_len(&dest), 6);
+
+        merge_pieces(&dest).unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello world!");
         assert!(partial_pieces(&dest).is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -883,7 +883,8 @@ pub fn cached_downloaded_bytes(remote: &RemoteModel) -> u64 {
 }
 
 /// Finish cache bookkeeping without network access when every expected blob is
-/// already present (including a fully-written partial file left by a crash).
+/// already present (including a fully-written partial file, or one whose parallel
+/// pieces are all on disk but not yet merged, left by a crash).
 pub fn finalize_cached_download(remote: &RemoteModel) -> Result<PathBuf> {
     let primary = remote.file.as_deref().context("Hub artifact has no filename")?;
     if remote.blobs.is_empty() {
@@ -893,6 +894,9 @@ pub fn finalize_cached_download(remote: &RemoteModel) -> Result<PathBuf> {
         let (incomplete, complete) = cache_blob_paths(&remote.repo, &blob.oid)
             .context("Hugging Face cache directory is unavailable")?;
         if !complete.metadata().is_ok_and(|metadata| metadata.len() == blob.size_bytes) {
+            // A transfer interrupted after its last range landed but before
+            // the pieces were appended reads as fully downloaded; assemble it.
+            hf::merge_pieces(&incomplete)?;
             if incomplete.metadata().is_ok_and(|metadata| metadata.len() == blob.size_bytes) {
                 fs::rename(&incomplete, &complete)
                     .with_context(|| format!("completing cached blob {}", complete.display()))?;
