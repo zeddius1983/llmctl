@@ -102,6 +102,11 @@ first, and shows the selected one as a conversation — reasoning, answer and to
 calls, streaming live. Works for both runtimes; the relay is hardened for a
 network-facing endpoint. See [release notes](release-notes-v0.6.0.md).
 
+**v0.6.1 — faster Hugging Face downloads** — Hub transfers fetch large files as
+up to four byte ranges in parallel over HTTP/2 and resume without redoing the
+split (ADR-023); a 1.6 GB GGUF went from ~1 MB/s to 8.6 MB/s through a proxy
+tunnel. See [release notes](release-notes-v0.6.1.md).
+
 Branching: each remaining phase is built on its own `feature/<task>` branch.
 When a batch is ready to ship, the feature branches merge into a release umbrella
 (e.g. **`feature/v0.1.0`**), which then merges to `main` and is tagged. (Early
@@ -368,7 +373,9 @@ newest first; selecting one shows it beside the list as a conversation —
 reasoning dimmed, the answer and tool calls, streaming live — and `L` opens it
 full screen. `Tab` jumps between panes.
 
-### Parallel Hub downloads over HTTP/2 — `feature/parallel-downloads`
+### v0.6.1 — Parallel Hub downloads over HTTP/2
+
+Merged to `main` through PR #49 (`feature/parallel-downloads`).
 
 `hf::download_file` now fetches a large file as up to four byte ranges at once,
 each on its own HTTP/2 connection (reqwest), and assembles them; resume keeps
