@@ -373,6 +373,13 @@ newest first; selecting one shows it beside the list as a conversation —
 reasoning dimmed, the answer and tool calls, streaming live — and `L` opens it
 full screen. `Tab` jumps between panes.
 
+### Unreleased — work stealing for Hub downloads — `bugfix/download-stragglers`
+
+A stream that finishes its range takes over the back half of the slowest
+remaining one on a fresh connection, and a stream 8× slower than the best the
+transfer has reached reconnects, so a connection that slows down no longer
+holds back a download (ADR-023).
+
 ### v0.6.1 — Parallel Hub downloads over HTTP/2
 
 Merged to `main` through PR #49 (`feature/parallel-downloads`).

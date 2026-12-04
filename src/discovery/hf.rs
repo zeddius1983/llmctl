@@ -8,10 +8,12 @@
 //! recorded, but the transfer itself — `Range` resume, `HF_TOKEN` auth,
 //! cancellation, size verification — is the same job, and lives here.
 
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -32,12 +34,30 @@ const DOWNLOAD_STREAMS: u64 = 4;
 /// A file is only split if every range gets at least this much: below it,
 /// another connection costs more than it gains.
 const MIN_STREAM_BYTES: u64 = 32 * 1024 * 1024;
+/// A stream that finishes its range takes over the back half of the range with
+/// the most left, if that half is at least this big. Without it the slowest
+/// connection sets the pace for the end of every download; measured 2026-12-04,
+/// one of four streams fell to 270 KB/s and held a 21 GB file back by an hour
+/// while a fresh connection to the same bytes got 10 MB/s. Kept small, since
+/// whatever is left below twice this runs at the slowest stream's speed.
+const MIN_STEAL_BYTES: u64 = 1024 * 1024;
+/// How long a stream's speed is measured over before it is compared with the
+/// others'.
+const SLOW_WINDOW: Duration = Duration::from_secs(10);
+/// A stream this many times slower than the fastest drops its connection and
+/// resumes on a new one. Connections to the Hub's CDN differ wildly — four
+/// opened together ran at 4.7 MB/s, 2.5 MB/s, 1 MB/s and 50 KB/s — and a new
+/// connection to the same bytes is usually fast.
+const SLOW_FACTOR: u64 = 8;
 /// Marks a side piece: `<dest>.from-<offset>`.
 const PIECE_INFIX: &str = ".from-";
 const DOWNLOAD_ATTEMPTS: u32 = 5;
 const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
 const API_READ_TIMEOUT: Duration = Duration::from_secs(30);
-const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// A read that waits this long for a byte gives the connection up. Short, since
+/// a connection that stalls after delivering data is replaced at no cost (see
+/// `range_attempt`); one that never delivers counts as a failed attempt.
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
@@ -86,11 +106,22 @@ impl RetryPolicy {
 struct Split {
     streams: u64,
     min_bytes: u64,
+    /// The smallest back half a finished stream takes over from another range.
+    steal_bytes: u64,
+    /// How long a stream's speed is measured before it may be replaced for
+    /// being slow; `Duration::MAX` never replaces one.
+    slow_window: Duration,
 }
 
 impl Split {
-    const DOWNLOAD: Self = Self { streams: DOWNLOAD_STREAMS, min_bytes: MIN_STREAM_BYTES };
-    const SINGLE: Self = Self { streams: 1, min_bytes: u64::MAX };
+    const DOWNLOAD: Self = Self {
+        streams: DOWNLOAD_STREAMS,
+        min_bytes: MIN_STREAM_BYTES,
+        steal_bytes: MIN_STEAL_BYTES,
+        slow_window: SLOW_WINDOW,
+    };
+    const SINGLE: Self =
+        Self { streams: 1, min_bytes: u64::MAX, steal_bytes: u64::MAX, slow_window: Duration::MAX };
 }
 
 enum AttemptError {
@@ -98,6 +129,11 @@ enum AttemptError {
     Fatal(anyhow::Error),
     /// A ranged request got the whole body back: the file cannot be split.
     RangesUnsupported,
+    /// The connection ran far slower than another stream's; resume elsewhere.
+    SlowConnection {
+        rate: u64,
+        fastest: u64,
+    },
 }
 
 struct DownloadRequest<'a> {
@@ -380,6 +416,9 @@ fn download_url(request: DownloadRequest<'_>, mut progress: impl FnMut(u64, u64)
                 ranges = plan_ranges(dest, expected_bytes, Split::SINGLE);
             }
             Err(AttemptError::Retryable(error) | AttemptError::Fatal(error)) => return Err(error),
+            Err(AttemptError::SlowConnection { .. }) => {
+                return Err(anyhow!("a slow connection escaped its range's retry loop"));
+            }
         }
     }
 
@@ -395,8 +434,93 @@ fn download_url(request: DownloadRequest<'_>, mut progress: impl FnMut(u64, u64)
     Ok(true)
 }
 
-/// Fetch every range on its own thread, reporting the combined progress from
-/// this one. The first range to fail stops the rest; their bytes stay on disk.
+/// A range as it is being fetched. `end` moves down when another stream takes
+/// over the back half of what is left; `next` is the offset of the next byte
+/// to be written.
+struct Slot {
+    path: PathBuf,
+    start: u64,
+    end: AtomicU64,
+    next: AtomicU64,
+    bounded: bool,
+    /// Bytes per second over the last full measuring window; zero while the
+    /// range is not being fetched.
+    rate: AtomicU64,
+}
+
+impl Slot {
+    fn new(path: PathBuf, start: u64, end: u64, bounded: bool) -> Self {
+        let next = start + file_len(&path);
+        Self {
+            path,
+            start,
+            end: AtomicU64::new(end),
+            next: AtomicU64::new(next),
+            bounded,
+            rate: AtomicU64::new(0),
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        self.end.load(Ordering::Relaxed).saturating_sub(self.next.load(Ordering::Relaxed))
+    }
+}
+
+/// Ranges not yet started, and those started, which a free stream may split.
+struct Work {
+    /// The best speed any stream reached during this transfer. Connections
+    /// degrade together as well as alone, and a stream is only judged slow
+    /// against something it could be doing.
+    peak: u64,
+    pending: VecDeque<Arc<Slot>>,
+    started: Vec<Arc<Slot>>,
+}
+
+/// The range a free stream should fetch next: one not yet started, or else the
+/// back half of the started range with the most left.
+///
+/// The victim keeps writing until its `next` reaches the new `end`. It checks
+/// `end` before every write of at most one buffer, and the half taken is far
+/// bigger than a buffer, so it cannot overrun the new boundary; if it ever did,
+/// merging tolerates overlapping pieces.
+fn next_slot(work: &Mutex<Work>, dest: &Path, split: Split) -> Option<Arc<Slot>> {
+    let mut work = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(slot) = work.pending.pop_front() {
+        work.started.push(Arc::clone(&slot));
+        return Some(slot);
+    }
+    let victim =
+        work.started.iter().filter(|slot| slot.bounded).max_by_key(|slot| slot.remaining())?;
+    let half = victim.remaining() / 2;
+    if half < split.steal_bytes.max(1) {
+        return None;
+    }
+    let end = victim.end.load(Ordering::Relaxed);
+    let middle = end - half;
+    victim.end.store(middle, Ordering::Relaxed);
+    tracing::debug!(
+        from = victim.start,
+        at = middle,
+        bytes = half,
+        "splitting a range for a free stream"
+    );
+    let slot = Arc::new(Slot::new(piece_path(dest, middle), middle, end, true));
+    work.started.push(Arc::clone(&slot));
+    Some(slot)
+}
+
+/// The speed a stream measured at `rate` is judged against: the best any
+/// stream is running at now or reached earlier in this transfer.
+fn fastest_rate(work: &Mutex<Work>, rate: u64) -> u64 {
+    let mut work = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    work.peak = work.peak.max(rate);
+    work.started.iter().map(|slot| slot.rate.load(Ordering::Relaxed)).fold(work.peak, u64::max)
+}
+
+/// Fetch the ranges with up to `split.streams` threads, reporting the combined
+/// progress from this one. A stream that finishes takes on more work (see
+/// [`next_slot`]) until none is left. The first to fail stops the rest; their
+/// bytes stay on disk.
 fn fetch_ranges(
     request: &DownloadRequest<'_>,
     ranges: &[ByteRange],
@@ -405,17 +529,27 @@ fn fetch_ranges(
     let expected = request.expected_bytes;
     let done = AtomicU64::new(partial_bytes(request.dest, expected));
     let stop = AtomicBool::new(false);
+    let work = Mutex::new(Work {
+        pending: ranges
+            .iter()
+            .map(|range| {
+                Arc::new(Slot::new(range.path.clone(), range.start, range.end, range.bounded))
+            })
+            .collect(),
+        started: Vec::new(),
+        peak: 0,
+    });
+    let streams = (ranges.len() as u64).clamp(1, request.split.streams.max(1));
     let report = |progress: &mut dyn FnMut(u64, u64)| {
         progress(done.load(Ordering::Relaxed).min(expected), expected);
     };
 
     let results = std::thread::scope(|scope| {
-        let workers: Vec<_> = ranges
-            .iter()
-            .map(|range| {
-                let (done, stop) = (&done, &stop);
+        let workers: Vec<_> = (0..streams)
+            .map(|_| {
+                let (done, stop, work) = (&done, &stop, &work);
                 scope.spawn(move || {
-                    let result = fetch_range(request, range, done, stop);
+                    let result = fetch_slots(request, work, done, stop);
                     if !matches!(result, Ok(true)) {
                         stop.store(true, Ordering::Relaxed);
                     }
@@ -459,41 +593,82 @@ fn fetch_ranges(
     }
 }
 
+/// One stream: fetch ranges until there are none left to take.
+fn fetch_slots(
+    request: &DownloadRequest<'_>,
+    work: &Mutex<Work>,
+    done: &AtomicU64,
+    stop: &AtomicBool,
+) -> std::result::Result<bool, AttemptError> {
+    while let Some(slot) = next_slot(work, request.dest, request.split) {
+        let fetched = fetch_range(request, &slot, work, done, stop);
+        slot.rate.store(0, Ordering::Relaxed);
+        if !fetched? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Fetch one range, retrying transient failures from wherever its file ends.
+/// Each range gets a client, and so a connection, of its own: a connection
+/// that has slowed down is left behind with the range it was serving. One that
+/// runs far slower than another stream is replaced on the spot, without
+/// counting as a failed attempt: data was flowing, just slowly.
 fn fetch_range(
     request: &DownloadRequest<'_>,
-    range: &ByteRange,
+    slot: &Slot,
+    work: &Mutex<Work>,
     done: &AtomicU64,
     stop: &AtomicBool,
 ) -> std::result::Result<bool, AttemptError> {
     let DownloadRequest { repo, revision, file, cancelled, retry, .. } = *request;
     let halted = || cancelled.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed);
+    let fastest = |rate| fastest_rate(work, rate);
     let attempts = retry.attempts.max(1);
-    let client = download_client().map_err(AttemptError::Fatal)?;
-    for attempt in 1..=attempts {
+    let mut client = download_client().map_err(AttemptError::Fatal)?;
+    let mut attempt = 0;
+    loop {
         if halted() {
             return Ok(false);
         }
-        match range_attempt(&client, request, range, done, &halted) {
+        let result = range_attempt(&client, request, slot, done, &halted, &fastest);
+        if let Err(AttemptError::SlowConnection { rate, fastest }) = result {
+            tracing::info!(
+                repository = repo,
+                revision,
+                file,
+                range_start = slot.start,
+                resume_offset = slot.next.load(Ordering::Relaxed),
+                rate,
+                fastest,
+                "replacing a slow Hugging Face connection"
+            );
+            slot.rate.store(0, Ordering::Relaxed);
+            client = download_client().map_err(AttemptError::Fatal)?;
+            continue;
+        }
+        attempt += 1;
+        match result {
             Ok(completed) => {
                 if completed && attempt > 1 {
                     tracing::info!(
                         repository = repo,
                         revision,
                         file,
-                        range_start = range.start,
+                        range_start = slot.start,
                         attempt,
                         "Hugging Face download recovered after retry"
                     );
                 }
                 return Ok(completed);
             }
-            Err(AttemptError::Retryable(error)) if attempt == attempts => {
+            Err(AttemptError::Retryable(error)) if attempt >= attempts => {
                 tracing::error!(
                     repository = repo,
                     revision,
                     file,
-                    range_start = range.start,
+                    range_start = slot.start,
                     attempt,
                     error = %format_args!("{error:#}"),
                     "Hugging Face download exhausted its retries"
@@ -509,10 +684,10 @@ fn fetch_range(
                     repository = repo,
                     revision,
                     file,
-                    range_start = range.start,
+                    range_start = slot.start,
                     attempt,
                     next_attempt = attempt + 1,
-                    resume_offset = range.start + file_len(&range.path),
+                    resume_offset = slot.next.load(Ordering::Relaxed),
                     delay_ms = delay.as_millis(),
                     error = %format_args!("{error:#}"),
                     "retrying interrupted Hugging Face download"
@@ -524,34 +699,35 @@ fn fetch_range(
             Err(error) => return Err(error),
         }
     }
-
-    unreachable!("the retry loop always returns")
 }
 
 fn range_attempt(
     client: &reqwest::blocking::Client,
     request: &DownloadRequest<'_>,
-    range: &ByteRange,
+    slot: &Slot,
     done: &AtomicU64,
     halted: &impl Fn() -> bool,
+    fastest: &impl Fn(u64) -> u64,
 ) -> std::result::Result<bool, AttemptError> {
     let DownloadRequest { repo, file, url, .. } = *request;
-    let existing = file_len(&range.path);
-    let position = range.start + existing;
-    if existing > 0 && position >= range.end {
+    let existing = file_len(&slot.path);
+    let position = slot.start + existing;
+    slot.next.store(position, Ordering::Relaxed);
+    let end = slot.end.load(Ordering::Relaxed);
+    if existing > 0 && position >= end {
         return Ok(true);
     }
 
     let mut call = client.get(url);
-    if range.bounded {
-        call = call.header("Range", format!("bytes={position}-{}", range.end - 1));
+    if slot.bounded {
+        call = call.header("Range", format!("bytes={position}-{}", end - 1));
     } else if existing > 0 {
         call = call.header("Range", format!("bytes={position}-"));
     }
     if let Ok(token) = std::env::var("HF_TOKEN") {
         call = call.bearer_auth(token);
     }
-    let response = call.send().map_err(|error| {
+    let mut response = call.send().map_err(|error| {
         AttemptError::Retryable(anyhow!(error).context(format!("downloading hf://{repo}/{file}")))
     })?;
     let status = response.status().as_u16();
@@ -567,7 +743,7 @@ fn range_attempt(
     // A lone stream discards its partial and takes it; a range of a split file
     // cannot, so the whole transfer falls back to one stream.
     let partial_content = status == 206;
-    if range.bounded && !partial_content {
+    if slot.bounded && !partial_content {
         return Err(AttemptError::RangesUnsupported);
     }
     let resumed = existing > 0 && partial_content;
@@ -578,20 +754,17 @@ fn range_attempt(
     } else {
         options.truncate(true);
         // Take back what this file had counted toward the total.
-        done.fetch_sub(existing.min(range.end - range.start), Ordering::Relaxed);
+        done.fetch_sub(existing.min(end - slot.start), Ordering::Relaxed);
+        slot.next.store(slot.start, Ordering::Relaxed);
     }
     let mut output = options
-        .open(&range.path)
-        .with_context(|| format!("opening partial download {}", range.path.display()))
+        .open(&slot.path)
+        .with_context(|| format!("opening partial download {}", slot.path.display()))
         .map_err(AttemptError::Fatal)?;
 
-    let mut written = if resumed { existing } else { 0 };
-    // A bounded range reads exactly its own bytes. A lone stream reads to the
-    // end, so a body longer than expected shows up as a size mismatch below.
-    let limit =
-        if range.bounded { range.end.saturating_sub(range.start + written) } else { u64::MAX };
-    let mut reader = response.take(limit);
     let mut buffer = vec![0_u8; 256 * 1024];
+    let mut window_started = Instant::now();
+    let mut window_bytes = 0_u64;
     loop {
         if halted() {
             output
@@ -600,27 +773,72 @@ fn range_attempt(
                 .map_err(AttemptError::Fatal)?;
             return Ok(false);
         }
-        let read = reader
-            .read(&mut buffer)
-            .context("reading Hugging Face response")
-            .map_err(AttemptError::Retryable)?;
+        let read = match response.read(&mut buffer) {
+            Ok(read) => read,
+            // A connection that stalls (the read timeout) or breaks after
+            // delivering data is replaced like a slow one; it was working, so
+            // this is not a failed attempt. Each such reconnect needs progress
+            // first, so it cannot loop.
+            Err(_) if slot.bounded && slot.next.load(Ordering::Relaxed) > position => {
+                output
+                    .flush()
+                    .context("flushing Hugging Face download")
+                    .map_err(AttemptError::Fatal)?;
+                return Err(AttemptError::SlowConnection { rate: 0, fastest: fastest(0) });
+            }
+            Err(error) => {
+                return Err(AttemptError::Retryable(
+                    anyhow!(error).context("reading Hugging Face response"),
+                ));
+            }
+        };
         if read == 0 {
             break;
         }
+        // A bounded range writes only up to its current end, which another
+        // stream may have pulled in since the request was sent. A lone stream
+        // writes everything, so a body longer than expected shows up as a size
+        // mismatch below.
+        let next = slot.next.load(Ordering::Relaxed);
+        let keep = if slot.bounded {
+            (read as u64).min(slot.end.load(Ordering::Relaxed).saturating_sub(next)) as usize
+        } else {
+            read
+        };
         output
-            .write_all(&buffer[..read])
+            .write_all(&buffer[..keep])
             .context("writing Hugging Face download")
             .map_err(AttemptError::Fatal)?;
-        written = written.saturating_add(read as u64);
-        done.fetch_add(read as u64, Ordering::Relaxed);
+        slot.next.store(next + keep as u64, Ordering::Relaxed);
+        done.fetch_add(keep as u64, Ordering::Relaxed);
+        window_bytes += keep as u64;
+        let elapsed = window_started.elapsed();
+        if elapsed >= request.split.slow_window {
+            let rate = (window_bytes as f64 / elapsed.as_secs_f64()) as u64;
+            slot.rate.store(rate, Ordering::Relaxed);
+            let fastest = fastest(rate);
+            if slot.bounded && rate.saturating_mul(SLOW_FACTOR) < fastest {
+                output
+                    .flush()
+                    .context("flushing Hugging Face download")
+                    .map_err(AttemptError::Fatal)?;
+                return Err(AttemptError::SlowConnection { rate, fastest });
+            }
+            window_started = Instant::now();
+            window_bytes = 0;
+        }
+        if slot.bounded && next + keep as u64 >= slot.end.load(Ordering::Relaxed) {
+            break;
+        }
     }
     output.flush().context("flushing Hugging Face download").map_err(AttemptError::Fatal)?;
 
-    let received = range.start + written;
-    if received != range.end {
+    let received = slot.next.load(Ordering::Relaxed);
+    let end = slot.end.load(Ordering::Relaxed);
+    let complete = if slot.bounded { received >= end } else { received == end };
+    if !complete {
         return Err(AttemptError::Retryable(anyhow!(
-            "incomplete Hugging Face download for {file}: received bytes up to {received} of {}",
-            range.end
+            "incomplete Hugging Face download for {file}: received bytes up to {received} of {end}"
         )));
     }
     Ok(true)
@@ -858,6 +1076,19 @@ mod tests {
 
     impl RangeServer {
         fn start(body: &'static [u8], honour_ranges: bool) -> Self {
+            Self::start_with(body, honour_ranges, None, false)
+        }
+
+        /// Like `start`, but a request for a range beginning at `slow_from` is
+        /// answered at a crawl, as a connection to a struggling edge would be.
+        /// With `paced`, every other answer runs at a steady ~400 KB/s instead
+        /// of all at once, so its speed can be measured.
+        fn start_with(
+            body: &'static [u8],
+            honour_ranges: bool,
+            slow_from: Option<usize>,
+            paced: bool,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
@@ -871,7 +1102,9 @@ mod tests {
                         continue;
                     };
                     let seen = Arc::clone(&seen);
-                    thread::spawn(move || serve(stream, body, honour_ranges, &seen));
+                    thread::spawn(move || {
+                        serve(stream, body, honour_ranges, slow_from, paced, &seen)
+                    });
                 }
             });
             Self { url, ranges, finished, acceptor: Some(acceptor) }
@@ -897,6 +1130,8 @@ mod tests {
         mut stream: std::net::TcpStream,
         body: &[u8],
         honour_ranges: bool,
+        slow_from: Option<usize>,
+        paced: bool,
         seen: &std::sync::Mutex<Vec<String>>,
     ) {
         stream.set_nonblocking(false).unwrap();
@@ -941,6 +1176,16 @@ mod tests {
                 head
             }
         };
+        let slow = slow_from.is_some() && span.map(|(start, _)| start) == slow_from;
+        if slow || paced {
+            for chunk in response.chunks(if slow { 64 } else { 4096 }) {
+                if stream.write_all(chunk).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        }
         let _ = stream.write_all(&response);
     }
 
@@ -970,7 +1215,20 @@ mod tests {
         let root = scratch_dir("parallel");
         let dest = root.join("model.gguf.part");
 
-        assert!(fetch(&server.url, &dest, 12, Split { streams: 3, min_bytes: 1 }).unwrap());
+        assert!(
+            fetch(
+                &server.url,
+                &dest,
+                12,
+                Split {
+                    streams: 3,
+                    min_bytes: 1,
+                    steal_bytes: u64::MAX,
+                    slow_window: Duration::MAX
+                }
+            )
+            .unwrap()
+        );
 
         assert_eq!(std::fs::read(&dest).unwrap(), BODY);
         assert_eq!(server.ranges(), ["0-3", "4-7", "8-11"]);
@@ -980,12 +1238,128 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_stream_takes_over_half_of_a_slow_range() {
+        // 16 KiB in two ranges; the first is served at ~6 KB/s, so on its own
+        // it would take over a second.
+        let body: &'static [u8] =
+            Box::leak((0..16 * 1024).map(|index| (index % 251) as u8).collect::<Vec<_>>().into());
+        let server = RangeServer::start_with(body, true, Some(0), false);
+        let root = scratch_dir("steal");
+        let dest = root.join("model.gguf.part");
+        let started = Instant::now();
+
+        let split =
+            Split { streams: 2, min_bytes: 1, steal_bytes: 256, slow_window: Duration::MAX };
+        assert!(fetch(&server.url, &dest, body.len() as u64, split).unwrap());
+
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(partial_pieces(&dest).is_empty(), "pieces left behind");
+        let ranges = server.ranges();
+        assert!(ranges.len() > 2, "nothing was taken over: {ranges:?}");
+        assert!(started.elapsed() < Duration::from_millis(1000), "took {:?}", started.elapsed());
+        drop(server);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_connection_far_slower_than_another_is_replaced() {
+        // Two 128 KiB ranges. The first connection crawls at ~6 KB/s, which
+        // alone would take 20 s; the second runs at ~400 KB/s. Taking over
+        // ranges is off, so only replacing the slow connection can save time.
+        let body: &'static [u8] =
+            Box::leak((0..256 * 1024).map(|index| (index % 251) as u8).collect::<Vec<_>>().into());
+        let server = RangeServer::start_with(body, true, Some(0), true);
+        let root = scratch_dir("slow");
+        let dest = root.join("model.gguf.part");
+        let started = Instant::now();
+
+        let split = Split {
+            streams: 2,
+            min_bytes: 1,
+            steal_bytes: u64::MAX,
+            slow_window: Duration::from_millis(200),
+        };
+        assert!(fetch(&server.url, &dest, body.len() as u64, split).unwrap());
+
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        let ranges = server.ranges();
+        // The slow range was asked for again from where it had got to.
+        assert!(
+            ranges.iter().any(|range| range != "0-131071" && range != "131072-262143"),
+            "the slow connection was kept: {ranges:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        drop(server);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn streams_are_judged_against_the_best_speed_of_the_transfer() {
+        let work = Mutex::new(Work { pending: VecDeque::new(), started: Vec::new(), peak: 0 });
+        let slot = Arc::new(Slot::new(PathBuf::from("/nonexistent/f.part"), 0, 1000, true));
+        work.lock().unwrap().started.push(Arc::clone(&slot));
+
+        // Early on a stream ran at 4 MB/s; it is now the only one, at 100 KB/s.
+        assert_eq!(fastest_rate(&work, 4_000_000), 4_000_000);
+        slot.rate.store(100_000, Ordering::Relaxed);
+        // The best it is held to is still what the transfer reached, so a
+        // stream that degrades along with every other one is still replaced.
+        let fastest = fastest_rate(&work, 100_000);
+        assert_eq!(fastest, 4_000_000);
+        assert!(100_000 * SLOW_FACTOR < fastest);
+    }
+
+    #[test]
+    fn a_range_split_mid_flight_stops_at_its_new_end() {
+        let root = scratch_dir("split");
+        let dest = root.join("f.part");
+        let work = Mutex::new(Work {
+            pending: VecDeque::new(),
+            started: vec![Arc::new(Slot::new(dest.clone(), 0, 1000, true))],
+            peak: 0,
+        });
+        let split =
+            Split { streams: 2, min_bytes: 1, steal_bytes: 100, slow_window: Duration::MAX };
+
+        let taken = next_slot(&work, &dest, split).expect("half of the range");
+        assert_eq!((taken.start, taken.end.load(Ordering::Relaxed)), (500, 1000));
+        assert_eq!(taken.path, piece_path(&dest, 500));
+        let victim = Arc::clone(&work.lock().unwrap().started[0]);
+        assert_eq!(victim.end.load(Ordering::Relaxed), 500);
+
+        // The victim has 200 left after writing 300; the new range has 500.
+        victim.next.store(300, Ordering::Relaxed);
+        let again = next_slot(&work, &dest, split).expect("half of the new range");
+        assert_eq!((again.start, again.end.load(Ordering::Relaxed)), (750, 1000));
+
+        // Halves under steal_bytes are left where they are.
+        taken.next.store(700, Ordering::Relaxed);
+        victim.next.store(450, Ordering::Relaxed);
+        again.next.store(900, Ordering::Relaxed);
+        assert!(next_slot(&work, &dest, split).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_server_without_range_support_falls_back_to_one_stream() {
         let server = RangeServer::start(BODY, false);
         let root = scratch_dir("no-ranges");
         let dest = root.join("model.gguf.part");
 
-        assert!(fetch(&server.url, &dest, 12, Split { streams: 3, min_bytes: 1 }).unwrap());
+        assert!(
+            fetch(
+                &server.url,
+                &dest,
+                12,
+                Split {
+                    streams: 3,
+                    min_bytes: 1,
+                    steal_bytes: u64::MAX,
+                    slow_window: Duration::MAX
+                }
+            )
+            .unwrap()
+        );
 
         assert_eq!(std::fs::read(&dest).unwrap(), BODY);
         // The last request is the lone stream, asking for no range at all.
@@ -1006,7 +1380,20 @@ mod tests {
         std::fs::write(piece_path(&dest, 6), b"wo").unwrap();
         assert_eq!(partial_bytes(&dest, 12), 5);
 
-        assert!(fetch(&server.url, &dest, 12, Split { streams: 4, min_bytes: 1 }).unwrap());
+        assert!(
+            fetch(
+                &server.url,
+                &dest,
+                12,
+                Split {
+                    streams: 4,
+                    min_bytes: 1,
+                    steal_bytes: u64::MAX,
+                    slow_window: Duration::MAX
+                }
+            )
+            .unwrap()
+        );
 
         assert_eq!(std::fs::read(&dest).unwrap(), BODY);
         // Only the missing bytes are asked for; the split is not redone.

@@ -1365,6 +1365,23 @@ from 1 to 8 MB/s between requests.
   bytes, and first appends any piece that already continues the scratch file
   (one appended before a crash but never deleted is dropped, one that overlaps
   is trimmed).
+- *Work stealing* (added 2026-12-04, after the first real use). Fixed ranges
+  let the slowest connection set the pace for the end of a download: on a
+  21 GB file one of four streams fell to 270 KB/s and held the transfer back by
+  an hour, while a fresh connection to the same bytes got 10 MB/s. Now a stream
+  that finishes takes over the back half of the range with the most left (if
+  that half is at least 1 MiB), on a new connection, and the victim stops at
+  its new end. At most four streams run at once, also when a resume finds more
+  pieces than that.
+- *Replacing slow connections.* Connections to the CDN differ wildly and
+  degrade — four opened together ran at 4.7 MB/s, 2.5 MB/s, 1 MB/s and 50 KB/s,
+  and later every open one sank to 60–275 KB/s while fresh ones got 2–6.5 MB/s.
+  Each stream measures its speed over 10 s windows; one 8× slower than the best
+  any stream has reached in this transfer (now or earlier, so streams that
+  degrade together are still caught) drops its connection and resumes on a new
+  one. A read that fails or stalls (30 s read timeout) after the attempt
+  delivered data does the same. Neither counts as a failed attempt, and each
+  needs progress first, so neither can loop.
 - *Fallback.* A ranged request answered with 200 means the server ignores
   `Range`; the pieces are deleted and the file is fetched as one stream, as
   before.
