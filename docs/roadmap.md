@@ -107,6 +107,12 @@ up to four byte ranges in parallel over HTTP/2 and resume without redoing the
 split (ADR-023); a 1.6 GB GGUF went from ~1 MB/s to 8.6 MB/s through a proxy
 tunnel. See [release notes](release-notes-v0.6.1.md).
 
+**v0.6.2 — downloads that keep their speed to the end** — a stream that
+finishes takes over half of the slowest remaining range, and a connection 8×
+slower than the best the transfer has reached is replaced on the spot
+(ADR-023). A 21 GB GGUF held ~13.5 MB/s through a proxy tunnel, with six slow
+connections replaced along the way. See [release notes](release-notes-v0.6.2.md).
+
 Branching: each remaining phase is built on its own `feature/<task>` branch.
 When a batch is ready to ship, the feature branches merge into a release umbrella
 (e.g. **`feature/v0.1.0`**), which then merges to `main` and is tagged. (Early
@@ -373,7 +379,9 @@ newest first; selecting one shows it beside the list as a conversation —
 reasoning dimmed, the answer and tool calls, streaming live — and `L` opens it
 full screen. `Tab` jumps between panes.
 
-### Unreleased — work stealing for Hub downloads — `bugfix/download-stragglers`
+### v0.6.2 — work stealing and slow-connection replacement
+
+Merged to `main` through PR #51 (`bugfix/download-stragglers`).
 
 A stream that finishes its range takes over the back half of the slowest
 remaining one on a fresh connection, and a stream 8× slower than the best the
