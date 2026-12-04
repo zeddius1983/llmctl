@@ -822,6 +822,7 @@ pub fn download_model(
         if incomplete.metadata().is_ok_and(|metadata| metadata.len() == blob.size_bytes) {
             fs::rename(&incomplete, &complete)
                 .with_context(|| format!("completing cached blob {}", complete.display()))?;
+            hf::remove_partial_pieces(&incomplete);
             materialize_snapshot_file(remote, &blob.file, &complete)?;
             progress(cached_downloaded_bytes(remote), total);
             continue;
@@ -875,10 +876,7 @@ pub fn cached_downloaded_bytes(remote: &RemoteModel) -> u64 {
             if complete.metadata().is_ok_and(|metadata| metadata.len() == blob.size_bytes) {
                 blob.size_bytes
             } else {
-                incomplete
-                    .metadata()
-                    .map(|metadata| metadata.len().min(blob.size_bytes))
-                    .unwrap_or(0)
+                hf::partial_bytes(&incomplete, blob.size_bytes)
             }
         })
         .sum()
@@ -898,6 +896,7 @@ pub fn finalize_cached_download(remote: &RemoteModel) -> Result<PathBuf> {
             if incomplete.metadata().is_ok_and(|metadata| metadata.len() == blob.size_bytes) {
                 fs::rename(&incomplete, &complete)
                     .with_context(|| format!("completing cached blob {}", complete.display()))?;
+                hf::remove_partial_pieces(&incomplete);
             } else {
                 anyhow::bail!("download is still incomplete");
             }
@@ -996,7 +995,9 @@ fn deletion_in(hub: &Path, model: &Model, catalog: &[Model]) -> Option<Deletion>
 
         let mut candidates = Vec::new();
         if let Some((incomplete, complete)) = cache_blob_paths_in(hub, &remote.repo, &blob.oid) {
-            // A `.downloadInProgress` file is scratch for this oid either way.
+            // A `.downloadInProgress` file is scratch for this oid either way,
+            // and so are the side pieces of a parallel transfer into it.
+            candidates.extend(hf::partial_pieces(&incomplete));
             candidates.push(incomplete);
             if linked.is_none() {
                 // Nothing links the blob yet — an interrupted download leaves

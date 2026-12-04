@@ -368,6 +368,14 @@ newest first; selecting one shows it beside the list as a conversation —
 reasoning dimmed, the answer and tool calls, streaming live — and `L` opens it
 full screen. `Tab` jumps between panes.
 
+### Parallel Hub downloads over HTTP/2 — `feature/parallel-downloads`
+
+`hf::download_file` now fetches a large file as up to four byte ranges at once,
+each on its own HTTP/2 connection (reqwest), and assembles them; resume keeps
+the split and fetches only what is missing (ADR-023). Through a VLESS tunnel
+that made one HTTP/1.1 stream crawl, a 1.6 GB GGUF went from ~1 MB/s to
+8.6 MB/s on average.
+
 ## Next (post-v0.3.1)
 
 ### Online Hugging Face follow-ups

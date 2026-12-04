@@ -1024,7 +1024,7 @@ pub fn download(
                 if complete.metadata().is_ok_and(|m| m.len() == *size) {
                     return *size;
                 }
-                partial_path(&dir, file).metadata().map(|m| m.len().min(*size)).unwrap_or(0)
+                hf::partial_bytes(&partial_path(&dir, file), *size)
             })
             .sum()
     };
@@ -1045,14 +1045,15 @@ pub fn download(
             // Already have it, byte for byte. A scratch copy beside it is a
             // leftover, and would otherwise mark the model unfinished forever.
             let _ = std::fs::remove_file(&partial);
+            hf::remove_partial_pieces(&partial);
             continue;
         }
         if partial.metadata().is_ok_and(|m| m.len() == *size) {
+            hf::remove_partial_pieces(&partial);
             fetched.push(file); // fetched by an earlier attempt, never moved
             continue;
         }
-        let carried = done(&sizes)
-            .saturating_sub(partial.metadata().map(|m| m.len().min(*size)).unwrap_or(0));
+        let carried = done(&sizes).saturating_sub(hf::partial_bytes(&partial, *size));
         let transferred = hf::download_file(
             &flm.repo,
             &flm.revision,
@@ -1093,7 +1094,12 @@ fn unfinished(model: &Model) -> bool {
 }
 
 fn unfinished_in(dir: &Path, model: &Model) -> bool {
-    model.flm().is_some_and(|flm| flm.files.iter().any(|file| partial_path(dir, file).exists()))
+    model.flm().is_some_and(|flm| {
+        flm.files.iter().any(|file| {
+            let partial = partial_path(dir, file);
+            partial.exists() || !hf::partial_pieces(&partial).is_empty()
+        })
+    })
 }
 
 /// The order a finished transfer moves its files into place: `config.json`

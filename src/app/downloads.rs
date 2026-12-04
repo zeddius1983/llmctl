@@ -78,7 +78,10 @@ impl ModelDownload {
                 .blobs
                 .iter()
                 .filter_map(|blob| discovery::online::cache_blob_paths(&remote.repo, &blob.oid))
-                .flat_map(|(incomplete, complete)| [incomplete, complete])
+                .flat_map(|(incomplete, complete)| {
+                    let pieces = discovery::hf::partial_pieces(&incomplete);
+                    pieces.into_iter().chain([incomplete, complete])
+                })
                 .collect(),
             DownloadSource::Backend(transfer) => transfer.targets.clone(),
         }

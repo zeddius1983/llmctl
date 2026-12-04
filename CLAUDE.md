@@ -23,12 +23,15 @@ work and plug in behind the `RuntimeBackend` trait. Full spec:
 - **directories** — XDG base directories.
 - **walkdir** + **regex** — model discovery and download progress sizing.
 - **ureq** — blocking HTTPS used from background workers for Hugging Face browsing.
+- **reqwest** (blocking, HTTP/2, rustls on `ring`) — Hub file transfers only: parallel
+  ranged downloads in `discovery/hf.rs` (ADR-023).
 - **unicode-width** — fixed-width TUI cells are measured and padded in terminal
   columns, never in `char`s.
 - **anyhow** / **thiserror** — errors. **tracing** — file-based logging.
 - **libc** — `setsid`/signals for detached sessions, `/proc` sampling, `sysconf`.
-  No async runtime: a poll-based tick (`crossterm::event::poll`) drives live
-  session refresh instead of tokio (ADR-007).
+  No async runtime in llmctl's own code: a poll-based tick
+  (`crossterm::event::poll`) drives live session refresh instead of tokio
+  (ADR-007). reqwest's blocking client runs tokio internally, out of sight.
 
 ## Architecture (summary)
 
@@ -101,6 +104,8 @@ legacy profile migration), `~/.cache/llmctl/` (models.json, llama-server.help.tx
 - llmctl downloads FastFlowLM models from the Hub, not via `flm pull` — ADR-013.
 - Opt-in `debug` sessions record requests through a detached relay on the
   public port, the server on a private loopback port — ADR-022.
+- Hub downloads fetch up to four byte ranges in parallel over HTTP/2 into
+  `<scratch>.from-<offset>` side pieces, merged at the end — ADR-023.
 
 ## Coding standards
 
