@@ -13,10 +13,11 @@ pub mod logtail;
 pub mod proc;
 pub mod record;
 pub mod supervisor;
+pub mod telemetry;
 pub mod throughput;
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -125,6 +126,8 @@ pub struct Session {
     restart_pending: Option<PendingRestart>,
     /// The requests a debug session recorded; `None` for one without a relay.
     pub debug: Option<debug::DebugLog>,
+    /// The server reported that its model will never serve, and was stopped.
+    telemetry_failed: bool,
 }
 
 impl Session {
@@ -142,6 +145,7 @@ impl Session {
             recent: VecDeque::new(),
             restart_pending: None,
             debug,
+            telemetry_failed: false,
         }
     }
 
@@ -332,6 +336,7 @@ pub struct SessionManager {
     pub sessions: Vec<Session>,
     persistence_errors: Vec<String>,
     health_checks: health::HealthChecks,
+    telemetry: telemetry::Telemetry,
     /// The llmctl binary, which a debug session's relay runs as.
     relay_exe: Option<PathBuf>,
 }
@@ -353,6 +358,7 @@ impl SessionManager {
             sessions: Vec::new(),
             persistence_errors: Vec::new(),
             health_checks: health::HealthChecks::default(),
+            telemetry: telemetry::Telemetry::default(),
             relay_exe: relay_exe(),
         };
         mgr.rediscover();
@@ -381,6 +387,7 @@ impl SessionManager {
             sessions: Vec::new(),
             persistence_errors: Vec::new(),
             health_checks: health::HealthChecks::default(),
+            telemetry: telemetry::Telemetry::default(),
             relay_exe: None,
         };
         mgr.rediscover();
@@ -432,6 +439,7 @@ impl SessionManager {
         set_port_arg(&mut command.argv, upstream.unwrap_or(port));
         if upstream.is_some() {
             set_arg(&mut command.argv, "--host", "127.0.0.1");
+            set_listen_host(&mut command.argv, "127.0.0.1");
         }
 
         let id = next_id();
@@ -631,6 +639,7 @@ impl SessionManager {
     /// to call on the periodic UI tick.
     pub fn refresh(&mut self) {
         self.poll_health();
+        self.poll_telemetry();
         for idx in 0..self.sessions.len() {
             let session = &mut self.sessions[idx];
             if let (Some(log), Some(relay)) =
@@ -658,6 +667,13 @@ impl SessionManager {
 
             let was_running = self.sessions[idx].status == SessionStatus::Running;
             let progress = download_percent(&self.sessions[idx].record);
+            if let Some(poll) = crate::runtime::telemetry(&self.sessions[idx].record.runtime) {
+                let record = &self.sessions[idx].record;
+                // Straight to the server, past any debug relay: telemetry is
+                // not a request worth recording.
+                let host = if record.relay.is_some() { "127.0.0.1" } else { record.host.as_str() };
+                self.telemetry.request(&record.id, host, record.server_port(), poll);
+            }
 
             // The server already timed its own requests; read what it wrote
             // rather than timing anything here (see `session::throughput`).
@@ -704,6 +720,51 @@ impl SessionManager {
                 _ if progress.is_some() => SessionStatus::Downloading,
                 _ => SessionStatus::Starting,
             };
+        }
+    }
+
+    /// Apply what telemetry polls reported, and stop any server whose model
+    /// can never serve: Loom keeps such a process up, its readiness answering
+    /// 503 forever, so without this the session would sit in Starting holding
+    /// the device. Loom's reason goes into the session's log, where the Log
+    /// pane shows it beside the Crashed status.
+    fn poll_telemetry(&mut self) {
+        let live: HashSet<String> = self
+            .sessions
+            .iter()
+            .filter(|s| !s.status.is_terminal())
+            .map(|s| s.record.id.clone())
+            .collect();
+        self.telemetry.retain(|id| live.contains(id));
+        let now = Instant::now();
+        for (id, events) in self.telemetry.poll() {
+            let Some(idx) = self.sessions.iter().position(|s| s.record.id == id) else { continue };
+            let mut failure = None;
+            let s = &mut self.sessions[idx];
+            for event in events {
+                match event {
+                    telemetry::Event::Live(live) => s.throughput.record_live(live, now),
+                    telemetry::Event::Sample(sample) => s.throughput.record(sample),
+                    telemetry::Event::End => s.throughput.record_end(None),
+                    telemetry::Event::Context(reading) => s.context.record(reading),
+                    telemetry::Event::Failed(message) => failure = Some(message),
+                }
+            }
+            if let Some(message) = failure
+                && !s.telemetry_failed
+                && !s.requested_stop
+            {
+                s.telemetry_failed = true;
+                append_log(
+                    &s.record.log_file,
+                    &format!("llmctl: the model failed to load: {message}"),
+                );
+                if let Some(pid) = self.live_pid(idx)
+                    && let Err(error) = self.supervisor.stop(pid)
+                {
+                    self.persistence_errors.push(format!("Could not stop PID {pid}: {error}"));
+                }
+            }
         }
     }
 
@@ -1014,6 +1075,14 @@ fn probe_key(record: &SessionRecord) -> health::ProbeKey {
     }
 }
 
+/// Add a line of llmctl's own to a session's log, best effort.
+fn append_log(path: &Path, line: &str) {
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 /// Seconds since the Unix epoch.
 fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -1051,6 +1120,28 @@ fn slug(s: &str) -> String {
 /// Replace the value following `--port` in an argv (used on restart).
 fn set_port_arg(argv: &mut [String], port: u16) {
     set_arg(argv, "--port", &port.to_string());
+    // Loom names its endpoint as one `--listen=HOST:PORT` argument.
+    for arg in argv.iter_mut() {
+        if let Some(addr) = arg.strip_prefix(LISTEN)
+            && let Some((host, _)) = addr.rsplit_once(':')
+        {
+            *arg = format!("{LISTEN}{host}:{port}");
+        }
+    }
+}
+
+/// The flag prefix of Loom's endpoint argument.
+const LISTEN: &str = "--listen=";
+
+/// Point a `--listen=HOST:PORT` argument at `host`, keeping its port.
+fn set_listen_host(argv: &mut [String], host: &str) {
+    for arg in argv.iter_mut() {
+        if let Some(addr) = arg.strip_prefix(LISTEN)
+            && let Some((_, port)) = addr.rsplit_once(':')
+        {
+            *arg = format!("{LISTEN}{host}:{port}");
+        }
+    }
 }
 
 /// Replace the value following `flag` in an argv.
@@ -1779,5 +1870,16 @@ mod tests {
         ];
         set_port_arg(&mut argv, 8042);
         assert_eq!(argv.last().unwrap(), "8042");
+    }
+
+    #[test]
+    fn a_listen_address_takes_the_resolved_port_and_the_relay_host() {
+        let mut argv: Vec<String> =
+            vec!["loom-serve".into(), "--device=amdgpu".into(), "--listen=0.0.0.0:8080".into()];
+        set_port_arg(&mut argv, 8042);
+        assert_eq!(argv[2], "--listen=0.0.0.0:8042");
+        set_listen_host(&mut argv, "127.0.0.1");
+        assert_eq!(argv[2], "--listen=127.0.0.1:8042");
+        assert_eq!(argv[1], "--device=amdgpu");
     }
 }

@@ -46,6 +46,11 @@ binary = "llama-server"
 [runtime.fastflowlm]
 binary = "flm"
 
+# Loom (hrx-loom) serves model packages on AMD GPUs, NPUs, Vulkan or the CPU.
+# Packages live under ~/.config/llmctl/models/loom/<owner>/<repo>/package.
+[runtime.loom]
+binary = "loom-serve"
+
 [defaults]
 host = "127.0.0.1"
 port = 8000
@@ -96,6 +101,7 @@ pub enum ModelLayout {
 pub struct RuntimeConfig {
     pub llama_cpp: LlamaCppConfig,
     pub fastflowlm: FastFlowLmConfig,
+    pub loom: LoomConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,6 +130,21 @@ pub struct FastFlowLmConfig {
 impl Default for FastFlowLmConfig {
     fn default() -> Self {
         Self { binary: "flm".to_string() }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LoomConfig {
+    /// `loom-serve` name or absolute path, resolved on `$PATH` if not absolute.
+    /// Like `flm`, it may be a wrapper (a distrobox export, say); llmctl
+    /// re-acquires the real server from `/proc` after launch.
+    pub binary: String,
+}
+
+impl Default for LoomConfig {
+    fn default() -> Self {
+        Self { binary: "loom-serve".to_string() }
     }
 }
 

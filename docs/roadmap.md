@@ -16,6 +16,7 @@ Living status of the build. Update this when phases complete or scope shifts
 | 6 | Source-aware model catalog | ✅ Done |
 | 7 | Online Hugging Face catalog | ✅ Done |
 | 8 | Runtime backends + FastFlowLM (AMD NPU) | ✅ Done |
+| 9 | Loom runtime (ADR-024) | 🔶 9.1 done (installed packages) |
 
 **v0.1.0 released** — Phases 0–3 (the MVP), plus extra launch options
 (`--no-mmap`, `--cache-type-k`/`-v`, speculative decoding) and a README, were
@@ -545,6 +546,26 @@ Not available: HTTP status codes and per-endpoint counts (no access log at any
 level; only the errors above). `/metrics` needs `--metrics`. `/props` (model
 quantization, modalities, template tool/reasoning support, build,
 `is_sleeping`) belongs in a future Engine view.
+
+### Phase 9 — Loom runtime (ADR-024, branch `feature/loom-runtime`)
+- [x] Phase 0 spike: fetch, serve, readiness, deployment overrides, `/logz`
+      throughput, `/proc` identity, shutdown, GPU concurrency (findings in ADR-024)
+- [x] 9.1 Run installed packages: `LoomBackend`, version discovery, package
+      scan under `models/loom/<owner>/<repo>/package`, schema and templates,
+      generated deployment document (context/rows/prefill/max-tokens),
+      `/v1/ready` readiness, failed registrations stopped with Loom's reason,
+      HTTP telemetry (`session::telemetry`) for the Monitor, HTTP/1.1 probe,
+      `--flag=value` / `--listen=` in `/proc` matching and port rewriting
+- [ ] 9.1 follow-ups: smoke-test the debug relay with a Loom session; until
+      9.2, packages are installed by hand (`loom-fetch … --output
+      ~/.config/llmctl/models/loom/<owner>/<repo>/package`)
+- [ ] 9.2 Catalogs and downloads: `online ▸ sdk` and `online ▸ loom-fun`,
+      `info.json` preview (features, memory, context, local-GPU gates),
+      `loom-fetch` transfer worker with lock-size progress and
+      `--origin=checkpoint=` reuse, share-aware deletion
+- [ ] 9.3 Follow-ups: NPU on this box (registration fails with "XDNA image does
+      not match the admitted native context" on SDK 0.3.0), NPU concurrency,
+      `rows`/`max_sessions` tuning, gate-name → local GPU table
 
 ### Diffusion model support
 - [ ] Discover `llama-diffusion-cli` beside `llama-server` and on `$PATH`,

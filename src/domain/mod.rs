@@ -84,15 +84,54 @@ pub enum CatalogEntry {
 }
 
 /// A GGUF may keep its remote identity after being cached locally. FastFlowLM
-/// has its own tag-addressed identity; both identities cannot coexist.
+/// has its own tag-addressed identity, and a Loom package its card's; no two
+/// identities can coexist.
 #[derive(Debug, Clone)]
 pub enum ModelSource {
     Gguf { remote: Option<RemoteModel> },
     FastFlowLm(FlmModel),
+    Loom(LoomModel),
 }
 
 fn main_revision() -> String {
     "main".to_string()
+}
+
+/// An installed Loom model package: a directory holding a `model.json` card,
+/// its `.loom` programs, a tokenizer and weights, as `loom-fetch` installs it.
+///
+/// Identity is the package's place in llmctl's tree (`<owner>/<repo>`), not the
+/// card's `model.id`: two ports of one upstream model share a `model.id` but
+/// are different packages with different programs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoomModel {
+    /// `<owner>/<repo>` — the Hub repository the package came from, or the
+    /// directory pair it was found under.
+    pub package: String,
+    /// The card's `model.id`: what clients put in a request's `model` field.
+    pub model_id: String,
+    /// Named presets, in card order. An installed card usually keeps only the
+    /// one it was fetched with.
+    #[serde(default)]
+    pub presets: Vec<LoomPreset>,
+    /// The service kind of the first preset (`text`, `embedding`, `image`…).
+    /// Only `text` services take execution overrides through a deployment.
+    #[serde(default)]
+    pub service_kind: String,
+}
+
+/// One preset of a Loom card, with the execution capacities it sets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoomPreset {
+    pub name: String,
+    #[serde(default)]
+    pub context_capacity: Option<u64>,
+    #[serde(default)]
+    pub rows: Option<u64>,
+    #[serde(default)]
+    pub prefill_capacity: Option<u64>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
 }
 
 /// A model in FastFlowLM's curated NPU catalog, as reported by `flm list`.
@@ -210,13 +249,20 @@ impl Model {
         match &self.entry {
             CatalogEntry::Directory { repository } => repository.as_ref(),
             CatalogEntry::Model(ModelSource::Gguf { remote }) => remote.as_ref(),
-            CatalogEntry::Model(ModelSource::FastFlowLm(_)) => None,
+            CatalogEntry::Model(ModelSource::FastFlowLm(_) | ModelSource::Loom(_)) => None,
         }
     }
 
     pub fn flm(&self) -> Option<&FlmModel> {
         match &self.entry {
             CatalogEntry::Model(ModelSource::FastFlowLm(flm)) => Some(flm),
+            _ => None,
+        }
+    }
+
+    pub fn loom(&self) -> Option<&LoomModel> {
+        match &self.entry {
+            CatalogEntry::Model(ModelSource::Loom(loom)) => Some(loom),
             _ => None,
         }
     }
@@ -233,6 +279,9 @@ impl Model {
     pub fn profile_key(&self) -> String {
         if let Some(flm) = self.flm() {
             return format!("flm:{}", flm.tag);
+        }
+        if let Some(loom) = self.loom() {
+            return format!("loom:{}", loom.package);
         }
         match self.remote() {
             Some(remote) => match &remote.file {

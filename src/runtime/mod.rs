@@ -11,6 +11,7 @@
 
 pub mod flm;
 pub mod llama_cpp;
+pub mod loom;
 
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -29,6 +30,7 @@ use crate::session::record::DownloadRecord;
 
 pub use flm::FlmBackend;
 pub use llama_cpp::LlamaCppBackend;
+pub use loom::LoomBackend;
 
 /// Stable persistence/catalog identity, independent of selection and ordering.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -466,6 +468,7 @@ pub fn templates_for(runtime: &str) -> &'static [Template] {
     match runtime {
         flm::NAME => flm::TEMPLATES,
         llama_cpp::NAME => llama_cpp::TEMPLATES,
+        loom::NAME => loom::TEMPLATES,
         _ => &[],
     }
 }
@@ -517,6 +520,16 @@ pub fn log_parsers(runtime: &str) -> LogParsers {
 
 /// Resolve a binary to an absolute path: honor an explicit path, else search
 /// `$PATH`.
+/// How to poll a runtime's request telemetry over HTTP, for one whose log
+/// says nothing about requests. Keyed by name like [`log_parsers`], because a
+/// session rediscovered from its record has no backend to ask.
+pub fn telemetry(runtime: &str) -> Option<crate::session::telemetry::Poll> {
+    match runtime {
+        loom::NAME => Some(loom::poll_telemetry),
+        _ => None,
+    }
+}
+
 pub(crate) fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
     let candidate = Path::new(binary);
     if candidate.is_absolute() || binary.contains('/') {
@@ -531,6 +544,7 @@ pub fn discover(config: &Config, paths: &Paths) -> Vec<Arc<dyn RuntimeBackend>> 
     let all: Vec<Arc<dyn RuntimeBackend>> = vec![
         Arc::new(LlamaCppBackend::discover(&config.runtime.llama_cpp, &paths.cache_dir)),
         Arc::new(FlmBackend::discover(&config.runtime.fastflowlm)),
+        Arc::new(LoomBackend::discover(&config.runtime.loom)),
     ];
     all.into_iter().filter(|backend| backend.listed()).collect()
 }
