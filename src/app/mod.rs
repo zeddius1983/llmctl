@@ -1685,19 +1685,29 @@ impl App {
         self.downloads.spawn(id, DownloadSource::Hub(Box::new(remote)), cancelled);
     }
 
-    /// Start a transfer prepared by the selected runtime.
-    /// Download `model` as the variant picked for it.
+    /// Download `model` as the variant picked for it. The picker holds a
+    /// snapshot, so the model may have been installed meanwhile.
     fn download_variant(&mut self, model: &Model, variant: &str) {
         let transfer = self
             .browser
             .runtimes
             .selected()
             .and_then(|backend| backend.model_transfer(model, Some(variant)));
-        if let Some(transfer) = transfer {
-            self.download_backend_model(transfer);
+        match transfer {
+            Some(transfer) => self.download_backend_model(transfer),
+            None => {
+                self.modals.message = Some(Message {
+                    title: "Cannot download".into(),
+                    lines: vec![format!(
+                        "{} can no longer be downloaded; it may already be installed.",
+                        model.display_label()
+                    )],
+                })
+            }
         }
     }
 
+    /// Start a transfer prepared by the selected runtime.
     fn download_backend_model(&mut self, transfer: ModelTransfer) {
         let model = &transfer.model;
         // Already tracked: jump to it rather than starting a second transfer.

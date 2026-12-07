@@ -84,13 +84,23 @@ pub fn device_keys(gpu: &LocalGpu) -> Vec<String> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceReport {
     pub key: String,
+    /// Whether the record carries test gates at all. One without is a
+    /// placeholder its `state` explains.
+    pub gated: bool,
+    /// `not_measured`, `not_a_target`, `unsupported`, `supported`; absent on a
+    /// measured record.
+    pub state: Option<String>,
+    /// Why a device is `not_a_target`, in the publisher's words.
+    pub reason: Option<String>,
+    /// What an `unsupported` device lacks: the memory the package needs.
+    pub required_bytes: Option<u64>,
     pub passed: usize,
     /// The gates that failed, by name.
     pub failed: Vec<String>,
     pub memory_bytes: Option<u64>,
     /// The preset its quick start serves.
     pub preset: Option<String>,
-    /// Tokens per second from the latest measured session.
+    /// Tokens per second from the latest session that measured each.
     pub decode: Option<f64>,
     pub prefill: Option<f64>,
 }
@@ -99,8 +109,17 @@ pub struct DeviceReport {
 pub fn device_report(info: &Value, keys: &[String]) -> Option<DeviceReport> {
     let devices = info.get("devices")?.as_object()?;
     let (key, device) = keys.iter().find_map(|key| Some((key, devices.get(key)?)))?;
-    let mut report = DeviceReport { key: key.clone(), ..DeviceReport::default() };
-    for (name, gate) in device.get("gates").and_then(Value::as_object).into_iter().flatten() {
+    let text = |name: &str| device.get(name).and_then(Value::as_str).map(str::to_string);
+    let gates = device.get("gates").and_then(Value::as_object).filter(|gates| !gates.is_empty());
+    let mut report = DeviceReport {
+        key: key.clone(),
+        gated: gates.is_some(),
+        state: text("state"),
+        reason: text("reason"),
+        required_bytes: device.get("required_bytes").and_then(Value::as_u64),
+        ..DeviceReport::default()
+    };
+    for (name, gate) in gates.into_iter().flatten() {
         match gate.get("status").and_then(Value::as_str) {
             Some("pass") => report.passed += 1,
             Some(_) => report.failed.push(name.clone()),
@@ -110,14 +129,12 @@ pub fn device_report(info: &Value, keys: &[String]) -> Option<DeviceReport> {
     report.memory_bytes = device.get("memory_bytes").and_then(Value::as_u64);
     report.preset =
         device.pointer("/quick_start/preset").and_then(Value::as_str).map(str::to_string);
-    let metrics = device
-        .pointer("/performance/sessions")
-        .and_then(Value::as_array)
-        .and_then(|sessions| sessions.last())
-        .and_then(|session| session.get("metrics"));
-    report.decode = loom_rate(metrics, "decode");
+    // Sessions interleave partial measurements (some only of speculative
+    // acceptance), so each figure comes from the newest session that has it.
+    let sessions = device.pointer("/performance/sessions").and_then(Value::as_array);
+    report.decode = latest_rate(sessions, "decode");
     report.prefill =
-        ["prefill_2k", "prefill_1k"].into_iter().find_map(|name| loom_rate(metrics, name));
+        ["prefill_2k", "prefill_1k"].into_iter().find_map(|name| latest_rate(sessions, name));
     Some(report)
 }
 
@@ -131,21 +148,32 @@ pub fn token_count(tokens: u64) -> String {
     }
 }
 
+/// Loom's figure for `name` from the newest of `sessions` that measured it.
+fn latest_rate(sessions: Option<&Vec<Value>>, name: &str) -> Option<f64> {
+    sessions?.iter().rev().find_map(|session| loom_rate(session.get("metrics"), name))
+}
+
 /// Loom's own figure for one measured metric.
 fn loom_rate(metrics: Option<&Value>, name: &str) -> Option<f64> {
     metrics?.pointer(&format!("/{name}/loom"))?.as_f64()
 }
 
-/// The devices `info` has records for.
+/// The devices `info` has test gates for; placeholder records do not count.
 pub fn tested_devices(info: &Value) -> Vec<String> {
+    let has_gates = |device: &Value| {
+        device.get("gates").and_then(Value::as_object).is_some_and(|gates| !gates.is_empty())
+    };
     info.get("devices")
         .and_then(Value::as_object)
-        .map(|devices| devices.keys().cloned().collect())
+        .map(|devices| {
+            devices.iter().filter(|(_, device)| has_gates(device)).map(|(k, _)| k.clone()).collect()
+        })
         .unwrap_or_default()
 }
 
-/// The card's features worth a glance, as short tags.
-pub fn features(info: &Value) -> Vec<String> {
+/// The card's features worth a glance, as short tags; per-device values (the
+/// drafting depth) as `device`'s record gets them.
+pub fn features(info: &Value, device: Option<&str>) -> Vec<String> {
     let Some(features) = info.pointer("/card/features").and_then(Value::as_object) else {
         return Vec::new();
     };
@@ -171,7 +199,9 @@ pub fn features(info: &Value) -> Vec<String> {
     }
     if let Some(spec) = present("speculative_decoding") {
         let method = spec.get("method").and_then(Value::as_str).unwrap_or("speculative");
-        tags.push(match spec.get("depth").and_then(Value::as_u64) {
+        let for_device = device.and_then(|key| spec.get("depth_by_gpu")?.get(key));
+        let depth = for_device.or_else(|| spec.get("depth"));
+        tags.push(match depth.and_then(Value::as_u64) {
             Some(depth) => format!("{} ×{depth}", method.to_uppercase()),
             None => method.to_uppercase(),
         });
@@ -225,10 +255,13 @@ mod tests {
                 "image_input": {"status": "yes", "value": {}},
                 "audio": {"status": "unknown", "value": null},
                 "tool_calling": {"status": "yes", "value": null},
-                "speculative_decoding": {"status": "yes", "value": {"method": "mtp", "depth": 3}}
+                "speculative_decoding": {"status": "yes",
+                    "value": {"method": "mtp", "depth": 2, "depth_by_gpu": {"radeon-r9700": 3}}}
             }},
             "devices": {
                 "radeon-r9700": {"gates": {"golden": {"status": "pass"}}},
+                "gfx1201-16gb": {"state": "not_measured"},
+                "gfx1150": {"state": "not_a_target", "reason": "no kernels"},
                 "strix-halo": {
                     "gates": {
                         "golden": {"status": "pass"},
@@ -238,8 +271,9 @@ mod tests {
                     "memory_bytes": 45000000000u64,
                     "quick_start": {"preset": "chat"},
                     "performance": {"sessions": [
-                        {"metrics": {"decode": {"loom": 1.0}}},
-                        {"metrics": {"decode": {"loom": 75.6}, "prefill_2k": {"loom": 3069.8}}}
+                        {"metrics": {"decode": {"loom": 1.0}, "prefill_1k": {"loom": 2.0}}},
+                        {"metrics": {"decode": {"loom": 75.6}, "prefill_2k": {"loom": 3069.8}}},
+                        {"metrics": {"spec_acceptance": {"loom": 0.69}}}
                     ]}
                 }
             }
@@ -257,8 +291,19 @@ mod tests {
         );
         assert_eq!(report.memory_bytes, Some(45_000_000_000));
         assert_eq!(report.preset.as_deref(), Some("chat"));
-        assert_eq!((report.decode, report.prefill), (Some(75.6), Some(3069.8)), "latest session");
-        assert!(device_report(&info(), &["gfx1150".to_string()]).is_none());
+        assert!(report.gated);
+        assert_eq!(
+            (report.decode, report.prefill),
+            (Some(75.6), Some(3069.8)),
+            "the newest session that measured them, past a partial one"
+        );
+        assert!(device_report(&info(), &["gfx1151".to_string()]).is_none());
+
+        let placeholder = device_report(&info(), &["gfx1201-16gb".to_string()]).unwrap();
+        assert!(!placeholder.gated);
+        assert_eq!((placeholder.passed, placeholder.state.as_deref()), (0, Some("not_measured")));
+        let excluded = device_report(&info(), &["gfx1150".to_string()]).unwrap();
+        assert_eq!(excluded.reason.as_deref(), Some("no kernels"));
     }
 
     #[test]
@@ -271,7 +316,13 @@ mod tests {
 
     #[test]
     fn only_present_features_are_listed() {
-        assert_eq!(features(&info()), ["256k context", "images", "tools", "MTP ×3"]);
-        assert_eq!(tested_devices(&info()), ["radeon-r9700", "strix-halo"]);
+        assert_eq!(features(&info(), None), ["256k context", "images", "tools", "MTP ×2"]);
+        assert_eq!(features(&info(), Some("radeon-r9700"))[3], "MTP ×3", "this GPU's depth");
+        assert_eq!(features(&info(), Some("strix-halo"))[3], "MTP ×2");
+        assert_eq!(
+            tested_devices(&info()),
+            ["radeon-r9700", "strix-halo"],
+            "placeholder records were never tested"
+        );
     }
 }

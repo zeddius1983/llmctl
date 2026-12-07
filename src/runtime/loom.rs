@@ -371,7 +371,7 @@ impl RuntimeBackend for LoomBackend {
                         .card
                         .pointer(&format!(
                             "/presets/{}/execution/context_capacity",
-                            pointer_key(name)
+                            catalog::pointer_escape(name)
                         ))
                         .and_then(Value::as_u64);
                     if let Some(context) = context {
@@ -566,14 +566,9 @@ fn recommended_preset(entry: &catalog::Entry, gpu: Option<&info::LocalGpu>) -> O
         .and_then(|(gpu, info)| info::device_report(info, &info::device_keys(gpu)))
         .and_then(|report| report.preset)
         .filter(|preset| {
-            entry.card.pointer(&format!("/presets/{}", pointer_key(preset))).is_some()
+            entry.card.pointer(&format!("/presets/{}", catalog::pointer_escape(preset))).is_some()
         });
     quick_start.or_else(|| catalog::default_preset(&entry.card))
-}
-
-/// A key as one step of a JSON pointer.
-fn pointer_key(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
 }
 
 /// The detail panel's lines for a package listed as `entry`.
@@ -599,7 +594,8 @@ fn details(
         lines.push(Detail::new(label, presets.join(", "), Tone::Plain));
     }
     let Some(info) = &entry.info else { return lines };
-    let features = info::features(info);
+    let report = gpu.and_then(|gpu| info::device_report(info, &info::device_keys(gpu)));
+    let features = info::features(info, report.as_ref().map(|r| r.key.as_str()));
     if !features.is_empty() {
         lines.push(Detail::new("Features", features.join(" · "), Tone::Plain));
     }
@@ -610,12 +606,31 @@ fn details(
         }
         return lines;
     };
-    let Some(report) = info::device_report(info, &info::device_keys(gpu)) else {
-        let elsewhere =
-            if tested.is_empty() { String::new() } else { format!("; only {}", tested.join(", ")) };
+    let elsewhere =
+        if tested.is_empty() { String::new() } else { format!("; only {}", tested.join(", ")) };
+    let Some(report) = report else {
         lines.push(Detail::new("Tested", format!("not on {}{elsewhere}", gpu.gfx), Tone::Bad));
         return lines;
     };
+    // A record without gates is a placeholder: its state says why.
+    if !report.gated {
+        let (verdict, tone) = match report.state.as_deref() {
+            Some("not_a_target") => ("not a target".to_string(), Tone::Bad),
+            Some("unsupported") => match report.required_bytes {
+                Some(bytes) => {
+                    (format!("unsupported, needs {}", crate::domain::human_size(bytes)), Tone::Bad)
+                }
+                None => ("unsupported".to_string(), Tone::Bad),
+            },
+            Some("supported") => ("supported, not measured".to_string(), Tone::Plain),
+            _ => (format!("not measured{elsewhere}"), Tone::Plain),
+        };
+        lines.push(Detail::new("Tested", format!("{}: {verdict}", report.key), tone));
+        if let Some(reason) = report.reason {
+            lines.push(Detail::new("Why", reason, Tone::Plain));
+        }
+        return lines;
+    }
     let total = report.passed + report.failed.len();
     let (verdict, tone) = if report.failed.is_empty() {
         (format!("{}: {total} gates passed", report.key), Tone::Good)
@@ -1538,6 +1553,22 @@ mod tests {
             "Tested: not on gfx1150; only radeon-r9700, strix-halo"
         );
         assert_eq!(text(details(&entry, loom, None))[2], "Tested on: radeon-r9700, strix-halo");
+
+        let mut placeholders = entry.clone();
+        let devices = &mut placeholders.info.as_mut().unwrap()["devices"];
+        devices["gfx1201-16gb"] = serde_json::json!({"state": "not_measured"});
+        devices["radeon-r9700"] =
+            serde_json::json!({"state": "not_a_target", "reason": "no RDNA4 kernels"});
+        let shown = |gpu: &info::LocalGpu| text(details(&placeholders, loom, Some(gpu)));
+        assert_eq!(
+            shown(&gpu("gfx1201", 16))[2],
+            "Tested: gfx1201-16gb: not measured; only strix-halo",
+            "a record without gates is not a pass"
+        );
+        assert_eq!(
+            shown(&gpu("gfx1201", 32))[2..],
+            ["Tested: radeon-r9700: not a target", "Why: no RDNA4 kernels"]
+        );
     }
 
     #[test]
