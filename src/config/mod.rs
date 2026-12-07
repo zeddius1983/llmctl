@@ -50,6 +50,7 @@ binary = "flm"
 # Packages live under ~/.config/llmctl/models/loom/<owner>/<repo>/package.
 [runtime.loom]
 binary = "loom-serve"
+fetch_binary = "loom-fetch"
 
 [defaults]
 host = "127.0.0.1"
@@ -140,11 +141,14 @@ pub struct LoomConfig {
     /// Like `flm`, it may be a wrapper (a distrobox export, say); llmctl
     /// re-acquires the real server from `/proc` after launch.
     pub binary: String,
+    /// `loom-fetch`, which installs packages. Looked for beside `loom-serve`
+    /// when this does not resolve.
+    pub fetch_binary: String,
 }
 
 impl Default for LoomConfig {
     fn default() -> Self {
-        Self { binary: "loom-serve".to_string() }
+        Self { binary: "loom-serve".to_string(), fetch_binary: "loom-fetch".to_string() }
     }
 }
 

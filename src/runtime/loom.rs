@@ -16,18 +16,23 @@
 //!   from the server's HTTP telemetry instead: `/v1/status` and `/logz`,
 //!   polled off the UI thread (see [`poll_telemetry`]).
 
+mod catalog;
+mod transfer;
+
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcCommand;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::config::{Defaults, LoomConfig};
-use crate::domain::{LoomModel, LoomPreset, Model, OptionItem, Runtime};
+use crate::domain::{LoomModel, LoomPreset, LoomSource, Model, OptionItem, Runtime};
 use crate::profiles::registry::{DEFAULT, OptionKind, OptionSchema, OptionSpec};
 use crate::profiles::templates::Template;
-use crate::runtime::{CatalogCtx, LaunchContext, RuntimeBackend};
+use crate::runtime::{CatalogCtx, Deletion, LaunchContext, RuntimeBackend, tree_bytes};
 use crate::session::command::Command;
 use crate::session::context::Reading;
 use crate::session::telemetry::{Event, TelemetryState};
@@ -41,8 +46,10 @@ const CATALOG_ROOT: &str = "loom";
 pub const PACKAGE_DIR: &str = "package";
 /// Where generated deployment documents go, inside a model's catalog directory.
 const SERVE_DIR: &str = "serve";
-/// Installed packages, as opposed to the online catalogs of Phase 9.2.
+/// Installed packages.
 const LOCAL_GROUP: &str = "local";
+/// Packages that can be fetched, from [`catalog`].
+const ONLINE_GROUP: &str = "online";
 /// The card file that makes a directory a package.
 const CARD: &str = "model.json";
 
@@ -223,6 +230,10 @@ pub static TEMPLATES: &[Template] = &[
 /// The Loom backend: a discovered `loom-serve`.
 pub struct LoomBackend {
     runtime: Runtime,
+    /// Set by the first catalog read. That one happens at startup, before the
+    /// first frame, and must not wait on the network; later reads run on a
+    /// catalog worker and may refresh the online catalog.
+    started: AtomicBool,
 }
 
 impl LoomBackend {
@@ -232,7 +243,14 @@ impl LoomBackend {
             debug!(binary = %cfg.binary, "loom-serve not found");
         }
         let version = binary_path.as_deref().and_then(query_version);
+        // `loom-fetch` ships beside `loom-serve`; a configured one wins.
+        let fetch = super::resolve_binary(&cfg.fetch_binary).or_else(|| {
+            let sibling = binary_path.as_deref()?.with_file_name("loom-fetch");
+            sibling.is_file().then_some(sibling)
+        });
+        transfer::set_fetch_binary(fetch);
         Self {
+            started: AtomicBool::new(false),
             runtime: Runtime {
                 name: NAME.into(),
                 description: "AMD GPU/NPU inference via loom-serve".into(),
@@ -263,8 +281,66 @@ impl RuntimeBackend for LoomBackend {
         TEMPLATES
     }
 
+    /// Installed packages, then everything the online catalogs offer that is
+    /// not installed. The online catalog is read from its cache; a catalog
+    /// worker refreshes it when it is missing or stale, or on `F5`.
     fn models(&self, ctx: &CatalogCtx) -> Vec<Model> {
-        scan(&ctx.models_dir.join(CATALOG_ROOT))
+        let root = ctx.models_dir.join(CATALOG_ROOT);
+        let cache_path = cache_path(ctx);
+        let startup = !self.started.swap(true, Ordering::Relaxed);
+        let mut cache = catalog::load(&cache_path);
+        let stale = cache.as_ref().is_none_or(|c| c.is_stale(catalog::now_unix()));
+        if !startup && (ctx.reload || stale) {
+            let fresh = catalog::refresh(cache.as_ref(), transfer::fetch_binary());
+            catalog::save(&cache_path, &fresh);
+            cache = Some(fresh);
+        }
+        let mut entries = cache.map(|c| c.entries).unwrap_or_default();
+        entries.sort_by_key(|entry| (entry.group.clone(), entry.repo.to_lowercase()));
+        catalog_models(&root, &entries)
+    }
+
+    /// The online catalog is read off the UI thread; ask for that read at
+    /// startup when the cached copy will not do.
+    fn wants_background_refresh(&self, ctx: &CatalogCtx) -> bool {
+        catalog::load(&cache_path(ctx)).is_none_or(|c| c.is_stale(catalog::now_unix()))
+    }
+
+    fn model_transfer(&self, model: &Model) -> Option<super::ModelTransfer> {
+        let loom = model.loom()?;
+        if loom.installed || loom.source.is_none() || transfer::fetch_binary().is_none() {
+            return None;
+        }
+        Some(super::ModelTransfer {
+            runtime: self.id(),
+            model: Box::new(model.clone()),
+            targets: vec![
+                transfer::scratch_dir(&model.catalog_dir),
+                model.catalog_dir.join(PACKAGE_DIR),
+            ],
+            run: transfer::download,
+        })
+    }
+
+    /// The package directory and the deployment documents written for it.
+    /// The weights stay: they are links into the Hugging Face cache, which
+    /// llama.cpp's `huggingface` source lists and can delete with its own
+    /// share-aware plan (ADR-015), and another package may use them too.
+    fn deletion(&self, model: &Model, _catalog: &[Model]) -> Option<Deletion> {
+        if !model.loom()?.installed {
+            return None;
+        }
+        let package = model.catalog_dir.join(PACKAGE_DIR);
+        if !package.join(CARD).is_file() {
+            return None;
+        }
+        let serve = model.catalog_dir.join(SERVE_DIR);
+        let mut trees = vec![package];
+        if serve.is_dir() {
+            trees.push(serve);
+        }
+        let bytes = trees.iter().map(|tree| tree_bytes(tree)).sum();
+        Some(Deletion { trees, bytes, ..Deletion::default() })
     }
 
     fn device_label(&self, options: &[OptionItem]) -> Option<String> {
@@ -367,6 +443,11 @@ impl RuntimeBackend for LoomBackend {
 
     fn launch_blocker(&self, ctx: &LaunchContext) -> Option<String> {
         let loom = ctx.model().loom()?;
+        if !loom.installed {
+            return Some(
+                "this package is not downloaded yet; press d on the model to fetch it".into(),
+            );
+        }
         let preset = chosen_preset(ctx.options)?;
         if loom.presets.iter().any(|p| p.name == preset) {
             return None;
@@ -389,6 +470,64 @@ impl RuntimeBackend for LoomBackend {
 // ---------------------------------------------------------------------------
 // Packages
 // ---------------------------------------------------------------------------
+
+/// The catalog cache file, beside llmctl's other caches.
+fn cache_path(ctx: &CatalogCtx) -> PathBuf {
+    ctx.cache_path.parent().unwrap_or(Path::new(".")).join(catalog::CACHE_FILE)
+}
+
+/// Installed packages under `root`, then the online `entries` that are not
+/// installed. An installed package that the online catalog also lists takes
+/// its source from there, so it knows where an update would come from.
+fn catalog_models(root: &Path, entries: &[catalog::Entry]) -> Vec<Model> {
+    let mut models = scan(root);
+    let installed: HashSet<String> =
+        models.iter().filter_map(|m| m.loom().map(|l| l.package.clone())).collect();
+    for model in &mut models {
+        let package = model.loom().map(|l| l.package.clone()).unwrap_or_default();
+        let listed = entries.iter().find(|e| format!("{}/{}", e.owner, e.repo) == package);
+        if let (
+            Some(entry),
+            crate::domain::CatalogEntry::Model(crate::domain::ModelSource::Loom(loom)),
+        ) = (listed, &mut model.entry)
+        {
+            loom.source = Some(entry.source.clone());
+        }
+    }
+    for entry in entries {
+        let package = format!("{}/{}", entry.owner, entry.repo);
+        if installed.contains(&package) {
+            continue;
+        }
+        let mut catalog_path = vec![ONLINE_GROUP.to_string(), entry.group.clone()];
+        if entry.group == catalog::SDK_GROUP {
+            catalog_path.push(entry.owner.clone());
+        }
+        catalog_path.push(entry.repo.clone());
+        let card = Card {
+            card: &entry.card,
+            lock: entry.lock.as_ref(),
+            architecture: None,
+            modified: entry.modified,
+        };
+        let placement = Placement {
+            owner: &entry.owner,
+            repo: &entry.repo,
+            catalog_path,
+            path: PathBuf::new(),
+            catalog_dir: root.join(&entry.owner).join(&entry.repo),
+        };
+        if let Some(mut model) = model_from(&card, placement, false) {
+            if let crate::domain::CatalogEntry::Model(crate::domain::ModelSource::Loom(loom)) =
+                &mut model.entry
+            {
+                loom.source = Some(entry.source.clone());
+            }
+            models.push(model);
+        }
+    }
+    models
+}
 
 /// Every package under `root`, found as `<owner>/<repo>/package/model.json`.
 /// Each model's profile directory is created on the way, as for FastFlowLM:
@@ -430,19 +569,29 @@ fn file_name(path: &Path) -> Option<String> {
     path.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
+/// The documents describing a package: its card and lock, and what else is
+/// known about it.
+struct Card<'a> {
+    card: &'a Value,
+    lock: Option<&'a Value>,
+    architecture: Option<String>,
+    modified: Option<u64>,
+}
+
+/// Where a model sits: in the browser, and on disk.
+struct Placement<'a> {
+    owner: &'a str,
+    repo: &'a str,
+    catalog_path: Vec<String>,
+    /// The package directory; empty for a package not yet downloaded.
+    path: PathBuf,
+    catalog_dir: PathBuf,
+}
+
 /// The model a package directory holds, read from its card, lock and
 /// `llm_config.json`.
 fn read_package(package: &Path, catalog_dir: &Path, owner: &str, repo: &str) -> Option<Model> {
     let card: Value = serde_json::from_slice(&std::fs::read(package.join(CARD)).ok()?).ok()?;
-    let model_id = card.pointer("/model/id")?.as_str()?.to_string();
-    let presets = presets(&card);
-    let service_kind = presets
-        .first()
-        .and_then(|_| first_preset_service(&card))
-        .and_then(|service| card.pointer(&format!("/services/{service}/kind")))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
     let lock: Option<Value> = std::fs::read(package.join("model.json.lock"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -455,31 +604,91 @@ fn read_package(package: &Path, catalog_dir: &Path, owner: &str, repo: &str) -> 
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|since| since.as_secs());
+    let mut model = model_from(
+        &Card { card: &card, lock: lock.as_ref(), architecture, modified },
+        Placement {
+            owner,
+            repo,
+            catalog_path: vec![LOCAL_GROUP.into(), owner.to_string(), repo.to_string()],
+            path: package.to_path_buf(),
+            catalog_dir: catalog_dir.to_path_buf(),
+        },
+        true,
+    )?;
+    if lock.is_none() {
+        model.size_bytes = linked_bytes(package);
+    }
+    if let crate::domain::CatalogEntry::Model(crate::domain::ModelSource::Loom(loom)) =
+        &mut model.entry
+    {
+        loom.source = document_source(&card);
+    }
+    Some(model)
+}
+
+/// The Hub repository and revision an installed card was fetched from, which
+/// `loom-fetch` records as the card's `document` origin.
+fn document_source(card: &Value) -> Option<LoomSource> {
+    let url = card.pointer("/origins/document/url")?.as_str()?;
+    let rest = url.strip_prefix("https://huggingface.co/")?;
+    let (repo, revision) = rest.split_once("/resolve/")?;
+    let revision = revision.trim_end_matches('/');
+    (!repo.is_empty() && !revision.is_empty())
+        .then(|| LoomSource::Hub { repo: repo.into(), revision: revision.into() })
+}
+
+/// A model from a package's documents. An installed card keeps only the
+/// preset it was fetched with; an online one lists them all, and its size is
+/// what the preset llmctl would fetch needs.
+fn model_from(documents: &Card, at: Placement, installed: bool) -> Option<Model> {
+    let card = documents.card;
+    let model_id = card.pointer("/model/id")?.as_str()?.to_string();
+    let presets = presets(card);
+    let fetched = catalog::default_preset(card);
+    let service_kind = fetched
+        .as_deref()
+        .and_then(|preset| card.pointer(&format!("/presets/{preset}/service")))
+        .and_then(Value::as_str)
+        .and_then(|service| card.pointer(&format!("/services/{service}/kind")))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let files = match (documents.lock, fetched.as_deref()) {
+        (Some(lock), Some(preset)) => catalog::preset_files(card, lock, preset),
+        _ => Vec::new(),
+    };
     let context_length = presets.iter().filter_map(|p| p.context_capacity).max();
-    let package_name = format!("{owner}/{repo}");
+    let package = format!("{}/{}", at.owner, at.repo);
     Some(Model {
         entry: crate::domain::CatalogEntry::Model(crate::domain::ModelSource::Loom(LoomModel {
-            package: package_name.clone(),
+            package: package.clone(),
             model_id,
             presets,
             service_kind: service_kind.clone(),
+            installed,
+            source: None,
         })),
-        id: format!("loom:{package_name}"),
-        name: repo.to_string(),
-        path: package.to_path_buf(),
+        id: format!("loom:{package}"),
+        name: at.repo.to_string(),
+        path: at.path,
         shard_paths: Vec::new(),
         mtp_path: None,
         dflash_path: None,
         dflash_block_size: None,
         projector_path: None,
         has_mtp: false,
-        catalog_path: vec![LOCAL_GROUP.into(), owner.to_string(), repo.to_string()],
-        catalog_dir: catalog_dir.to_path_buf(),
-        size_bytes: lock.as_ref().map(locked_bytes).unwrap_or_else(|| linked_bytes(package)),
-        quantization: lock.as_ref().and_then(quantization),
-        architecture,
+        catalog_path: at.catalog_path,
+        catalog_dir: at.catalog_dir,
+        size_bytes: files.iter().map(|f| f.size).sum(),
+        // The weights' quantization, not a drafter's or projector's.
+        quantization: files
+            .iter()
+            .filter(|f| f.origin.ends_with(".gguf"))
+            .max_by_key(|f| f.size)
+            .and_then(|f| quantization_of(&f.origin)),
+        architecture: documents.architecture.clone(),
         context_length,
-        modified,
+        modified: documents.modified,
         has_chat_template: service_kind == "text",
         runtime: NAME.to_string(),
     })
@@ -504,20 +713,6 @@ fn presets(card: &Value) -> Vec<LoomPreset> {
         .collect()
 }
 
-fn first_preset_service(card: &Value) -> Option<String> {
-    let (_, preset) = card.get("presets")?.as_object()?.iter().next()?;
-    Some(preset.get("service")?.as_str()?.to_string())
-}
-
-/// The package's payload size, as the lock records it: the weights are
-/// symlinks into the Hugging Face cache, so the directory itself is tiny.
-fn locked_bytes(lock: &Value) -> u64 {
-    lock.get("files")
-        .and_then(Value::as_array)
-        .map(|files| files.iter().filter_map(|f| f.get("size")?.as_u64()).sum())
-        .unwrap_or(0)
-}
-
 /// Without a lock, the size of everything the package names, links followed.
 fn linked_bytes(package: &Path) -> u64 {
     walkdir::WalkDir::new(package)
@@ -530,19 +725,25 @@ fn linked_bytes(package: &Path) -> u64 {
         .sum()
 }
 
-/// The quantization named by the package's GGUF weights, if it has any:
-/// `@checkpoint/Qwen3-0.6B-Q4_K_M.gguf` is `Q4_K_M`.
-fn quantization(lock: &Value) -> Option<String> {
-    lock.get("files")?.as_array()?.iter().find_map(|file| {
-        let origin = file.get("origin")?.as_str()?;
-        let stem = origin.rsplit('/').next()?.strip_suffix(".gguf")?;
-        let tag = stem.rsplit(['-', '.']).next()?;
-        let upper = tag.to_ascii_uppercase();
-        let quant = upper.starts_with('Q')
-            || upper.starts_with("IQ")
-            || matches!(upper.as_str(), "BF16" | "F16" | "F32" | "MXFP4");
-        quant.then(|| tag.to_string())
-    })
+/// The quantization a GGUF file's name carries:
+/// `@checkpoint/Qwen3-0.6B-Q4_K_M.gguf` is `Q4_K_M`, and so is the first shard
+/// `Qwen4-UD-Q4_K_XL-00001-of-00002.gguf` — the tag is the last name part that
+/// looks like one, not merely the last part.
+fn quantization_of(origin: &str) -> Option<String> {
+    let stem = origin.rsplit('/').next()?.strip_suffix(".gguf")?;
+    stem.rsplit(['-', '.']).find(|part| is_quant_tag(part)).map(str::to_string)
+}
+
+fn is_quant_tag(part: &str) -> bool {
+    let upper = part.to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        upper
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    numbered("Q")
+        || numbered("IQ")
+        || matches!(upper.as_str(), "BF16" | "F16" | "F32" | "MXFP4" | "FP8")
 }
 
 fn is_text(model: &Model) -> bool {
@@ -953,7 +1154,7 @@ mod tests {
         let model = model_in(&root);
         let options = with(defaults(), "context", "8192");
         let ctx = LaunchContext::new("/bin/loom-serve", &model, &options).unwrap();
-        let argv = LoomBackend { runtime: runtime() }.build_command(&ctx).argv;
+        let argv = backend().build_command(&ctx).argv;
         assert_eq!(argv[0], "/bin/loom-serve");
         assert_eq!(argv[1], "--device=amdgpu");
         assert_eq!(argv[2], "--listen=127.0.0.1:8080");
@@ -973,7 +1174,7 @@ mod tests {
             serde_json::json!({"kind": "text", "context_capacity": 8192})
         );
 
-        let backend = LoomBackend { runtime: runtime() };
+        let backend = backend();
         assert_eq!(backend.process_token(&ctx), target, "the token is the served target");
         let again = backend.build_command(&ctx).argv;
         assert_eq!(again[3], argv[3], "the same capacities name the same document");
@@ -990,7 +1191,7 @@ mod tests {
         let options =
             with(with(with(defaults(), "device", "xdna"), "pool-backing", "fixed"), "workers", "4");
         let ctx = LaunchContext::new("loom-serve", &model, &options).unwrap();
-        let backend = LoomBackend { runtime: runtime() };
+        let backend = backend();
         let argv = backend.build_command(&ctx).argv;
         assert!(argv.contains(&"--device=xdna".to_string()));
         assert!(argv.contains(&"--pool_backing=fixed".to_string()));
@@ -1012,7 +1213,7 @@ mod tests {
         }
         let options = with(defaults(), "preset", "embedding");
         let ctx = LaunchContext::new("loom-serve", &model, &options).unwrap();
-        let backend = LoomBackend { runtime: runtime() };
+        let backend = backend();
         let argv = backend.build_command(&ctx).argv;
         assert_eq!(argv[3], format!("--model={}", model.path.display()));
         assert_eq!(argv[4], "--preset=embedding");
@@ -1024,7 +1225,7 @@ mod tests {
     fn an_unknown_preset_blocks_the_launch() {
         let root = temp_dir("preset");
         let model = model_in(&root);
-        let backend = LoomBackend { runtime: runtime() };
+        let backend = backend();
         let options = with(defaults(), "preset", "vision");
         let ctx = LaunchContext::new("loom-serve", &model, &options).unwrap();
         let blocker = backend.launch_blocker(&ctx).unwrap();
@@ -1039,7 +1240,7 @@ mod tests {
     fn context_is_capped_at_the_cards_largest_preset() {
         let root = temp_dir("clamp");
         let model = model_in(&root);
-        let backend = LoomBackend { runtime: runtime() };
+        let backend = backend();
         assert_eq!(backend.clamp_to_model("context", "131072".into(), &model), "40960");
         assert_eq!(backend.clamp_to_model("context", "8192".into(), &model), "8192");
         assert_eq!(backend.clamp_to_model("context", DEFAULT.into(), &model), DEFAULT);
@@ -1052,7 +1253,7 @@ mod tests {
     fn all_resolved_defaults_pass_launch_validation() {
         let root = temp_dir("validate");
         let model = model_in(&root);
-        let backend = LoomBackend { runtime: runtime() };
+        let backend = backend();
         let defaults = crate::config::Defaults { host: "127.0.0.1".into(), port: 8000 };
         let options: Vec<OptionItem> = SPECS
             .iter()
@@ -1067,6 +1268,110 @@ mod tests {
         let text = "Starting container...  [ OK ]\nloom-serve 0.3.0 (commit e2c41a7)\n";
         assert_eq!(parse_version(text).as_deref(), Some("0.3.0"));
         assert_eq!(parse_version("loom-serve: command not found"), None);
+    }
+
+    fn backend() -> LoomBackend {
+        LoomBackend { runtime: runtime(), started: AtomicBool::new(true) }
+    }
+
+    fn online_entry(owner: &str, repo: &str) -> catalog::Entry {
+        catalog::Entry {
+            group: catalog::HUB_ORG.into(),
+            owner: owner.into(),
+            repo: repo.into(),
+            source: LoomSource::Hub { repo: format!("{owner}/{repo}"), revision: "abc".into() },
+            card: serde_json::from_str(CARD_JSON).unwrap(),
+            lock: Some(serde_json::from_str(LOCK_JSON).unwrap()),
+            info: None,
+            description: None,
+            modified: Some(1),
+        }
+    }
+
+    #[test]
+    fn the_quantization_is_found_in_shard_and_plain_names() {
+        assert_eq!(
+            quantization_of("@checkpoint/Qwen3-0.6B-Q4_K_M.gguf").as_deref(),
+            Some("Q4_K_M")
+        );
+        assert_eq!(
+            quantization_of("@c/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf").as_deref(),
+            Some("Q4_K_XL")
+        );
+        assert_eq!(quantization_of("@c/Ornith-122B-f16.gguf").as_deref(), Some("f16"));
+        assert_eq!(quantization_of("@c/mmproj-model.gguf"), None);
+        assert_eq!(quantization_of("tokenizer.json"), None);
+    }
+
+    #[test]
+    fn online_packages_are_listed_until_installed() {
+        let root = temp_dir("online");
+        install(&root, "loom-fun", "installed-loom");
+        let entries =
+            [online_entry("loom-fun", "installed-loom"), online_entry("loom-fun", "remote-loom")];
+        let models = catalog_models(&root, &entries);
+        assert_eq!(models.len(), 2, "the installed one is listed once, under local");
+
+        let local = &models[0];
+        assert_eq!(local.catalog_path[0], "local");
+        let source = local.loom().unwrap().source.clone();
+        assert_eq!(
+            source,
+            Some(LoomSource::Hub {
+                repo: "loom-fun/installed-loom".into(),
+                revision: "abc".into()
+            })
+        );
+
+        let remote = &models[1];
+        assert_eq!(remote.catalog_path, ["online", "loom-fun", "remote-loom"]);
+        assert!(!remote.loom().unwrap().installed);
+        assert_eq!(remote.path, PathBuf::new());
+        assert_eq!(remote.catalog_dir, root.join("loom-fun/remote-loom"));
+        assert_eq!(remote.size_bytes, 396705472 + 5969576);
+        assert_eq!(remote.profile_key(), "loom:loom-fun/remote-loom", "profiles survive install");
+
+        let backend = backend();
+        assert!(backend.deletion(remote, &models).is_none());
+        let options = defaults();
+        let ctx = LaunchContext::new("loom-serve", remote, &options).unwrap();
+        assert!(backend.launch_blocker(&ctx).unwrap().contains("press d"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_sdk_package_sits_under_its_owner() {
+        let mut entry = online_entry("Qwen", "Qwen3-0.6B");
+        entry.group = catalog::SDK_GROUP.into();
+        entry.source = LoomSource::Sdk { model: "Qwen/Qwen3-0.6B".into(), card: String::new() };
+        let models = catalog_models(Path::new("/nonexistent"), &[entry]);
+        assert_eq!(models[0].catalog_path, ["online", "sdk", "Qwen", "Qwen3-0.6B"]);
+    }
+
+    #[test]
+    fn deleting_a_package_removes_it_and_its_deployments_but_not_its_profiles() {
+        let root = temp_dir("delete");
+        let package = install(&root, "loom-fun", "pkg");
+        let model = scan(&root).remove(0);
+        std::fs::create_dir_all(model.catalog_dir.join(SERVE_DIR)).unwrap();
+        let plan = backend().deletion(&model, std::slice::from_ref(&model)).unwrap();
+        assert_eq!(plan.trees, [package.clone(), model.catalog_dir.join(SERVE_DIR)]);
+        plan.execute().unwrap();
+        assert!(!package.exists());
+        assert!(model.catalog_dir.join("profiles").is_dir());
+        assert!(scan(&root).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_installed_card_names_the_hub_revision_it_came_from() {
+        let card = serde_json::json!({"origins": {"document": {"kind": "url",
+            "url": "https://huggingface.co/loom-fun/x-loom/resolve/7a98/"}}});
+        assert_eq!(
+            document_source(&card),
+            Some(LoomSource::Hub { repo: "loom-fun/x-loom".into(), revision: "7a98".into() })
+        );
+        assert_eq!(document_source(&serde_json::json!({})), None);
     }
 
     fn runtime() -> Runtime {

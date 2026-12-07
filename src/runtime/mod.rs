@@ -423,6 +423,15 @@ pub trait RuntimeBackend: Send + Sync {
         false
     }
 
+    /// Whether this runtime's catalog should be read again on a catalog worker
+    /// right after startup. The startup read happens before the first frame
+    /// and must not wait on the network, so a runtime whose catalog lives
+    /// online serves a cached copy then, and asks for this when that copy is
+    /// missing or stale.
+    fn wants_background_refresh(&self, _ctx: &CatalogCtx) -> bool {
+        false
+    }
+
     /// Whether the browser offers this runtime at all. One whose hardware the
     /// machine lacks and whose tool is not installed has nothing to offer, and
     /// listing it only invites a dead end; one that is merely not ready yet

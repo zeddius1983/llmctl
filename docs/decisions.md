@@ -1398,8 +1398,8 @@ something needs it tuned.
 
 ## ADR-024: Loom as a package-addressed runtime, launched through a deployment document
 
-**Status:** Accepted (2026-12-07). Phase 0 spike and Phase 9.1 (running
-installed packages); catalogs and downloads (9.2) are still to come.
+**Status:** Accepted (2026-12-07). Phase 0 spike, Phase 9.1 (running
+installed packages) and Phase 9.2 (online catalogs and downloads).
 
 **Context:** [Loom](https://rocm.github.io/hrx-system/loom/) (`hrx-loom`,
 PyPI) is AMD's experimental compiler + runtime; `loom-serve` hosts models
@@ -1472,7 +1472,8 @@ The spike ran SDK 0.3.0 (`~/.local/bin/loom-*`, distrobox wrappers into
   version parsed from the `loom-serve X.Y.Z (commit …)` line, tolerating
   distrobox banners.
 - *Packages live in llmctl's tree:* `~/.config/llmctl/models/loom/<owner>/<repo>/`
-  (one installed package per Hub repo; a package is found by its `model.json`).
+  holds `package/` (what `loom-fetch` installed, found by its `model.json`),
+  `profiles/` and `serve/` (generated deployments). One package per repository.
 - *Launch via a generated deployment document,* not bare `--model=<dir>`, so
   context / rows / prefill / max_tokens are ordinary profile options. llmctl
   writes it beside the session record, with `name` = the card's `model.id`, and
@@ -1498,26 +1499,52 @@ The spike ran SDK 0.3.0 (`~/.local/bin/loom-*`, distrobox wrappers into
   of a `--flag=` argument and a port at the end of a `--flag=host:port`, and the
   launch path rewrites `--listen=HOST:PORT` for port resolution and the debug
   relay.
-- *Downloads go through `loom-fetch`* (unlike ADR-013): lock verification,
-  origin resolution, `.xz` unpacking and preset selection are Loom's format and
-  still changing. llmctl runs it as a transfer worker with `--no-input --json
-  --quiet --materialize=share`, measures progress against the lock's sizes, and
-  passes `--origin=checkpoint=` when the upstream GGUF is already in the HF cache.
-- *Catalogs:* `online ▸ sdk` (from `loom-fetch --list --json`) and
-  `online ▸ loom-fun` (Hub API `author=loom-fun`, `info.json` read lazily for the
-  preview: features, memory, context, gate status for the local GPU).
+- *Downloads split the work* (revised in 9.2 from "all through `loom-fetch`").
+  `loom-fetch` fetches weights through `huggingface_hub`, one HTTP/1.1 stream:
+  measured 2026-12-07 at 0.25–1.3 MB/s, a 45-minute ETA for a 769 MiB GGUF,
+  with no progress llmctl could read. So a transfer (`loom/transfer.rs`) reads
+  the card and lock at the source's revision, picks the preset's files (the
+  strings under its variant and service that name lock entries), downloads each
+  Hub origin's blobs with `online::download_model` — parallel ranges, resume,
+  real progress (ADR-023) — into the standard Hugging Face cache, then runs
+  `loom-fetch <source> --preset=P --output=<repo>/package.part
+  --origin=<name>=<snapshot> --materialize=share --no-input --json --quiet`.
+  `loom-fetch` still owns verification, origins, `.xz` unpacking and the card;
+  it links the cached weights instead of downloading them. The scratch
+  directory is renamed to `package/` only on success, so a half-installed
+  package is never scanned. Measured: 806 MB in 68 s, 1.1 GB in 31 s; an
+  interrupted transfer resumed. Cancelling stops `loom-fetch`, including the
+  real process behind a distrobox wrapper (found by its `--output=` argument).
+- *Preset:* `chat` when the card has one, else the first by name. serde_json
+  sorts keys, so the card's own order is lost, and per-device presets
+  (`chat-r9700`, `cdna-text`) sort before or after it arbitrarily.
+- *Catalogs* (`loom/catalog.rs`): `online ▸ loom-fun` from the Hub listing
+  (`?author=loom-fun&expand[]=sha` — the plain listing omits the commit), with
+  each repository's card, lock and `info.json` read at its commit and reused
+  until it changes; `online ▸ sdk ▸ <owner>` from `loom-fetch --list --json`,
+  whose cards sit beside the snapshot's `catalog.json`, reused while the
+  snapshot revision holds. Both are cached in `~/.cache/llmctl/loom-catalog.json`.
+  The startup read (before the first frame) serves only the cache; a catalog
+  worker refreshes it right after startup when it is missing or older than six
+  hours (`RuntimeBackend::wants_background_refresh`), and on `F5`. A first read
+  takes ~23 s for 76 repositories. A source that fails keeps its previous
+  entries. An installed package is listed under `local` only, and takes its
+  source from the catalog (else from its card's `document` origin).
+- *Deletion* removes `package/` and `serve/`, keeping `profiles/`. The weights
+  stay in the Hugging Face cache: llama.cpp's `huggingface` source lists them
+  and deletes them with its share-aware plan (ADR-015), and another package
+  may link the same blob.
 - `chat_argv` and `bench_argv` are `None`. `single_session()` is false: the
   trait cannot see the chosen device, and the NPU could not be exercised here.
 - Non-text packages (embeddings, speech, images) are served from the package
   directory with `--preset=`; a deployment's `definition` is only known for
   `kind: text`.
 
-**Consequences:** llmctl depends on `loom-fetch`'s CLI and JSON for downloads, so
-an SDK update can break them; the price of not duplicating a moving format.
-Download progress is coarser than llmctl's own Hub transfers, and range
-parallelism (ADR-023) does not apply. Deleting a package has to follow its
-symlinks into the HF content store and keep blobs another repo still names
-(ADR-015). Gate keys in `info.json` are device names (`strix-halo`,
-`radeon-r9700`, `gfx1201-16gb`), so matching them to the local GPU needs a small
-name table. NPU support stays unverified until a Loom NPU model registers on
-this hardware.
+**Consequences:** llmctl depends on `loom-fetch`'s CLI and JSON and on the
+card/lock layout to pick a preset's files; an SDK update can break either. A
+lock entry without a `sha256`, or an origin that is not a Hub repository, is
+left to `loom-fetch` and its slow path. Only the default preset can be fetched
+for now. Gate keys in `info.json` are device names (`strix-halo`,
+`radeon-r9700`, `gfx1201-16gb`) that still need a table to match the local GPU;
+`info.json` is cached but not yet shown. NPU support stays unverified until a
+Loom NPU model registers on this hardware.

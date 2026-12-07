@@ -63,7 +63,9 @@ src/
                  llama_cpp.rs (discovery, option table, /health), llama_cpp/command.rs (named requests),
                  flm.rs (FastFlowLM: flm discovery+validate, catalog, options,
                  resumable Hub downloads),
-                 loom.rs (Loom: package scan, deployment documents, /logz telemetry)
+                 loom.rs (Loom: package scan, deployment documents, /logz telemetry),
+                 loom/catalog.rs (cached loom-fun + SDK catalogs), loom/transfer.rs
+                 (weights via the Hub downloader, then loom-fetch)
   relay/         the debug relay (`llmctl relay …`): mod.rs (HTTP forwarder),
                  transcript.rs (JSONL events + reply assembly across API dialects)
   profiles/      registry.rs (OptionSchema + CLI rules), templates.rs

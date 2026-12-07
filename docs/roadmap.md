@@ -16,7 +16,7 @@ Living status of the build. Update this when phases complete or scope shifts
 | 6 | Source-aware model catalog | ✅ Done |
 | 7 | Online Hugging Face catalog | ✅ Done |
 | 8 | Runtime backends + FastFlowLM (AMD NPU) | ✅ Done |
-| 9 | Loom runtime (ADR-024) | 🔶 9.1 done (installed packages) |
+| 9 | Loom runtime (ADR-024) | 🔶 9.1–9.2 done; follow-ups open |
 
 **v0.1.0 released** — Phases 0–3 (the MVP), plus extra launch options
 (`--no-mmap`, `--cache-type-k`/`-v`, speculative decoding) and a README, were
@@ -556,16 +556,17 @@ quantization, modalities, template tool/reasoning support, build,
       `/v1/ready` readiness, failed registrations stopped with Loom's reason,
       HTTP telemetry (`session::telemetry`) for the Monitor, HTTP/1.1 probe,
       `--flag=value` / `--listen=` in `/proc` matching and port rewriting
-- [ ] 9.1 follow-ups: smoke-test the debug relay with a Loom session; until
-      9.2, packages are installed by hand (`loom-fetch … --output
-      ~/.config/llmctl/models/loom/<owner>/<repo>/package`)
-- [ ] 9.2 Catalogs and downloads: `online ▸ sdk` and `online ▸ loom-fun`,
-      `info.json` preview (features, memory, context, local-GPU gates),
-      `loom-fetch` transfer worker with lock-size progress and
-      `--origin=checkpoint=` reuse, share-aware deletion
-- [ ] 9.3 Follow-ups: NPU on this box (registration fails with "XDNA image does
-      not match the admitted native context" on SDK 0.3.0), NPU concurrency,
-      `rows`/`max_sessions` tuning, gate-name → local GPU table
+- [x] 9.2 Catalogs and downloads: `online ▸ loom-fun` (Hub listing, cards
+      cached per commit) and `online ▸ sdk` (`loom-fetch --list`), disk-cached
+      and refreshed on a worker; downloads fetch the preset's weights through
+      llmctl's Hub downloader, then `loom-fetch --origin=…` installs the
+      package; deletion of `package/` and `serve/`
+- [ ] 9.3 Follow-ups: smoke-test the debug relay with a Loom session; choose
+      the preset to fetch (only `chat`/first today); show `info.json` in the
+      preview (features, memory, test gates for the local GPU via a gate-name
+      table); update an installed package when its source moves on; NPU on this
+      box (registration fails with "XDNA image does not match the admitted
+      native context" on SDK 0.3.0) and NPU concurrency
 
 ### Diffusion model support
 - [ ] Discover `llama-diffusion-cli` beside `llama-server` and on `$PATH`,

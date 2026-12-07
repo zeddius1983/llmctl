@@ -410,7 +410,31 @@ impl App {
         app.sync_session_selection();
         // Derive the whole chain from the initially-selected runtime.
         app.rebuild_below(Pane::Runtime);
+        app.refresh_stale_catalogs();
         app
+    }
+
+    /// Read again, on a catalog worker, the catalogs a runtime could only serve
+    /// from a cache at startup (Loom's online catalog).
+    fn refresh_stale_catalogs(&mut self) {
+        let ctx = CatalogCtx {
+            sources: &self.model_sources,
+            cache_path: &self.model_cache,
+            models_dir: &self.models_dir,
+            view: self.catalog_view,
+            reload: false,
+        };
+        let stale: Vec<RuntimeId> = self
+            .browser
+            .runtimes
+            .items
+            .iter()
+            .filter(|backend| backend.wants_background_refresh(&ctx))
+            .map(|backend| backend.id())
+            .collect();
+        for runtime in stale {
+            self.refresh_runtime_models(&runtime, false);
+        }
     }
 
     /// Run the draw/input loop until the user quits. A short poll timeout drives
@@ -696,6 +720,16 @@ impl App {
     fn catalog_title(&self, prefix: &[String]) -> String {
         match self.catalog_view_label() {
             Some(view) => view.to_string(),
+            // Sort orders belong to the Hub-wide browser; another runtime's
+            // `online` group (Loom's) is a fixed catalog with none.
+            None if !self
+                .browser
+                .runtimes
+                .selected()
+                .is_some_and(|backend| backend.supports_online_browse()) =>
+            {
+                "Model".into()
+            }
             None => model_catalog_title(prefix, self.online_sort),
         }
     }
