@@ -60,10 +60,10 @@ impl Plan {
     fn read(source: &LoomSource) -> Result<Self> {
         let card_url = hf::resolve_url(&source.repo, &source.revision, "model.json");
         let lock_url = hf::resolve_url(&source.repo, &source.revision, "model.json.lock");
-        let card = get_json(&card_url)?;
+        let card = hf::get_json(&card_url)?;
         // A package without a lock still installs; loom-fetch fetches its
         // weights itself, slowly.
-        let lock = get_json(&lock_url).ok();
+        let lock = hf::get_json(&lock_url).ok();
         Self::new(card, lock.as_ref())
     }
 
@@ -203,12 +203,12 @@ fn follow_rewritten_history(remote: &mut RemoteModel) -> Result<()> {
     let api = |revision: &str, query: &str| {
         format!("https://huggingface.co/api/models/{}/revision/{revision}{query}", remote.repo)
     };
-    match hf::agent().get(&api(&pinned, "")).call() {
+    match hf::request(&api(&pinned, "")).call() {
         Err(ureq::Error::Status(400 | 404, _)) => {}
         // Present, or unreachable: the download reports the latter itself.
         _ => return Ok(()),
     }
-    let head = get_json(&api("main", "?blobs=true"))?;
+    let head = hf::get_json(&api("main", "?blobs=true"))?;
     let revision = rebase_on_head(remote, &head)?;
     warn!(
         repository = %remote.repo,
@@ -223,6 +223,10 @@ fn follow_rewritten_history(remote: &mut RemoteModel) -> Result<()> {
 /// The head commit `remote`'s blobs can be fetched from, given the Hub's
 /// `revision/main?blobs=true` answer: only if every one of them is there with
 /// the same sha256.
+///
+/// Only LFS files carry a sha256 in that answer; a plain git blob gives a git
+/// SHA-1, which no lock records. The blobs llmctl downloads are the weights,
+/// which the Hub stores in LFS, so one outside it counts as missing.
 fn rebase_on_head(remote: &RemoteModel, head: &Value) -> Result<String> {
     let short = |rev: &str| rev.chars().take(10).collect::<String>();
     let pinned = remote.revision.as_deref().unwrap_or_default();
@@ -334,7 +338,9 @@ fn failure_message(stdout: &str, stderr: &str) -> String {
 
 /// Stop a running `loom-fetch`. It may be a wrapper (a distrobox export) that
 /// left the real process elsewhere, so anything still writing to `output` is
-/// stopped too.
+/// stopped too. `output` is the package's scratch directory: a second llmctl
+/// installing the same package at the same moment shares it, and its
+/// `loom-fetch` stops as well — as it must, since both write the same files.
 fn stop(child: &mut std::process::Child, output: &Path) {
     let _ = child.kill();
     let _ = child.wait();
@@ -347,20 +353,6 @@ fn stop(child: &mut std::process::Child, output: &Path) {
             unsafe { libc::kill(pid, libc::SIGTERM) };
         }
     }
-}
-
-fn get_json(url: &str) -> Result<Value> {
-    let mut request = hf::agent().get(url);
-    if url.starts_with("https://huggingface.co/")
-        && let Ok(token) = std::env::var("HF_TOKEN")
-    {
-        request = request.set("Authorization", &format!("Bearer {token}"));
-    }
-    request
-        .call()
-        .with_context(|| format!("GET {url}"))?
-        .into_json()
-        .with_context(|| format!("parsing {url}"))
 }
 
 #[cfg(test)]

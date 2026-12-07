@@ -100,6 +100,14 @@ pub fn get(
     let text = String::from_utf8_lossy(&raw);
     let (head, body) = text.split_once("\r\n\r\n")?;
     let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        // Loom 0.3.0 closes after the body. A chunked one carries framing
+        // lines the parsers skip without a word, so say so, once.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(path, "a telemetry endpoint answered chunked, which is not decoded")
+        });
+    }
     Some((status, body.to_string()))
 }
 

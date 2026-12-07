@@ -529,6 +529,15 @@ pub fn log_parsers(runtime: &str) -> LogParsers {
 
 /// Resolve a binary to an absolute path: honor an explicit path, else search
 /// `$PATH`.
+pub(crate) fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
+    let candidate = Path::new(binary);
+    if candidate.is_absolute() || binary.contains('/') {
+        return candidate.exists().then(|| candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var).map(|dir| dir.join(binary)).find(|p| p.is_file())
+}
+
 /// How to poll a runtime's request telemetry over HTTP, for one whose log
 /// says nothing about requests. Keyed by name like [`log_parsers`], because a
 /// session rediscovered from its record has no backend to ask.
@@ -537,15 +546,6 @@ pub fn telemetry(runtime: &str) -> Option<crate::session::telemetry::Poll> {
         loom::NAME => Some(loom::poll_telemetry),
         _ => None,
     }
-}
-
-pub(crate) fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
-    let candidate = Path::new(binary);
-    if candidate.is_absolute() || binary.contains('/') {
-        return candidate.exists().then(|| candidate.to_path_buf());
-    }
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var).map(|dir| dir.join(binary)).find(|p| p.is_file())
 }
 
 /// Probe every known runtime, in display order.

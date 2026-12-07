@@ -158,14 +158,31 @@ pub struct TreeEntry {
     pub size: u64,
 }
 
+/// A `GET` of `url` on the [`agent`], carrying `HF_TOKEN` when it is set and
+/// the URL is the Hub's own.
+pub fn request(url: &str) -> ureq::Request {
+    let request = agent().get(url);
+    match std::env::var("HF_TOKEN") {
+        Ok(token) if url.starts_with("https://huggingface.co/") => {
+            request.set("Authorization", &format!("Bearer {token}"))
+        }
+        _ => request,
+    }
+}
+
+/// `GET` a JSON document from the Hub.
+pub fn get_json(url: &str) -> Result<serde_json::Value> {
+    request(url)
+        .call()
+        .with_context(|| format!("GET {url}"))?
+        .into_json()
+        .with_context(|| format!("parsing {url}"))
+}
+
 /// `GET /api/models/<repo>/tree/<revision>` — every file in the repository.
 pub fn tree(repo: &str, revision: &str) -> Result<Vec<TreeEntry>> {
     let url = format!("{API}/{}/tree/{}", encode_url_path(repo), encode_url_path(revision));
-    let mut request = agent().get(&url);
-    if let Ok(token) = std::env::var("HF_TOKEN") {
-        request = request.set("Authorization", &format!("Bearer {token}"));
-    }
-    request
+    request(&url)
         .call()
         .with_context(|| format!("listing hf://{repo}@{revision}"))?
         .into_json()

@@ -119,16 +119,13 @@ pub struct LoomModel {
     #[serde(default)]
     pub service_kind: String,
     /// Whether the package is on disk. An online catalog entry is not, until
-    /// it is downloaded.
-    #[serde(default = "installed_by_default")]
+    /// it is downloaded. Absent means not: a launch then asks for a download
+    /// instead of serving a path that may not exist.
+    #[serde(default)]
     pub installed: bool,
     /// Where the package can be fetched from, when known.
     #[serde(default)]
     pub source: Option<LoomSource>,
-}
-
-fn installed_by_default() -> bool {
-    true
 }
 
 /// Where a Loom package comes from: a Hub repository at a revision.

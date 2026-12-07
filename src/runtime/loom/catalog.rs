@@ -26,6 +26,8 @@ use crate::domain::LoomSource;
 pub const CACHE_FILE: &str = "loom-catalog.json";
 /// How long a fetched catalog is served before a worker refreshes it.
 const TTL_SECS: u64 = 6 * 3600;
+/// The most repositories one listing of the organization returns.
+const LISTING_LIMIT: usize = 1000;
 /// The Hub organization publishing community ports.
 pub const HUB_ORG: &str = "loom-fun";
 /// How many per-repository reads run at once.
@@ -89,14 +91,15 @@ pub fn now_unix() -> u64 {
 /// repository whose commit has not changed. If the Hub cannot be read, the
 /// previous entries stay rather than vanishing from the browser.
 pub fn refresh(previous: Option<&Cache>) -> Cache {
-    let entries = match hub_entries(previous) {
-        Ok(entries) => entries,
+    match hub_entries(previous) {
+        Ok(entries) => Cache { fetched_unix: now_unix(), entries },
         Err(err) => {
             warn!(%err, "could not read the loom-fun catalog");
-            previous.map(|cache| cache.entries.clone()).unwrap_or_default()
+            // The old timestamp, so the next catalog pass tries again rather
+            // than taking the failure as fresh for a whole TTL.
+            previous.cloned().unwrap_or_default()
         }
-    };
-    Cache { fetched_unix: now_unix(), entries }
+    }
 }
 
 /// One repository as the Hub's organization listing gives it.
@@ -112,10 +115,18 @@ struct Listing {
 fn hub_entries(previous: Option<&Cache>) -> Result<Vec<Entry>> {
     // The plain listing omits the commit; `expand` asks for it.
     let url = format!(
-        "https://huggingface.co/api/models?author={HUB_ORG}&limit=1000\
+        "https://huggingface.co/api/models?author={HUB_ORG}&limit={LISTING_LIMIT}\
          &expand[]=sha&expand[]=lastModified"
     );
-    let listings: Vec<Listing> = get(&url)?.into_json().context("parsing the loom-fun listing")?;
+    let listings: Vec<Listing> =
+        serde_json::from_value(hf::get_json(&url)?).context("parsing the loom-fun listing")?;
+    // The listing is not paged; a full page means repositories went unlisted.
+    if listings.len() >= LISTING_LIMIT {
+        warn!(
+            limit = LISTING_LIMIT,
+            "the loom-fun listing hit its limit; the catalog is truncated"
+        );
+    }
     let known: HashMap<(&str, &str), &Entry> = previous
         .map(|cache| {
             cache
@@ -137,7 +148,7 @@ fn hub_entries(previous: Option<&Cache>) -> Result<Vec<Entry>> {
         }
     }
     let fetched = parallel(missing, |(repo, sha, modified)| {
-        let file = |name: &str| get_json(&hf::resolve_url(&repo, &sha, name));
+        let file = |name: &str| hf::get_json(&hf::resolve_url(&repo, &sha, name));
         let card = match file("model.json") {
             Ok(card) => card,
             Err(err) => {
@@ -160,20 +171,6 @@ fn hub_entries(previous: Option<&Cache>) -> Result<Vec<Entry>> {
     entries.extend(fetched.into_iter().flatten());
     entries.sort_by_key(|entry| entry.repo.to_lowercase());
     Ok(entries)
-}
-
-fn get(url: &str) -> Result<ureq::Response> {
-    let mut request = hf::agent().get(url);
-    if url.starts_with("https://huggingface.co/")
-        && let Ok(token) = std::env::var("HF_TOKEN")
-    {
-        request = request.set("Authorization", &format!("Bearer {token}"));
-    }
-    request.call().with_context(|| format!("GET {url}"))
-}
-
-fn get_json(url: &str) -> Result<Value> {
-    get(url)?.into_json().with_context(|| format!("parsing {url}"))
 }
 
 /// Run `work` over `items` on up to [`PARALLEL`] threads, keeping order.
