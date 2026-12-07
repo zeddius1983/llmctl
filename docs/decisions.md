@@ -1515,6 +1515,10 @@ The spike ran SDK 0.3.0 (`~/.local/bin/loom-*`, distrobox wrappers into
   package is never scanned. Measured: 806 MB in 68 s, 1.1 GB in 31 s; an
   interrupted transfer resumed. Cancelling stops `loom-fetch`, including the
   real process behind a distrobox wrapper (found by its `--output=` argument).
+  When a card pins a commit the publisher has since squashed away (unsloth,
+  2026-12: every pinned URL a 404), the transfer moves that origin to the
+  repository's head, but only if each blob it needs has the lock's sha256
+  there; otherwise it fails naming the changed file.
 - *Preset:* `chat` when the card has one, else the first by name. serde_json
   sorts keys, so the card's own order is lost, and per-device presets
   (`chat-r9700`, `chat-16gb`) sort before or after it arbitrarily.

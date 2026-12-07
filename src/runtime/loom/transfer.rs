@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use tracing::warn;
 
 use super::catalog::{self, LockedFile};
 use crate::discovery::hf;
@@ -151,7 +152,8 @@ pub fn download(
     // The weights, into the Hugging Face cache.
     let mut origins = Vec::new();
     let mut before = 0;
-    for (name, remote) in plan.hub_downloads() {
+    for (name, mut remote) in plan.hub_downloads() {
+        follow_rewritten_history(&mut remote)?;
         let size: u64 = remote.blobs.iter().map(|blob| blob.size_bytes).sum();
         let result = online::download_model(&remote, cancelled, |done, _| {
             progress((before + done).min(total), total)
@@ -188,6 +190,63 @@ pub fn download(
         .with_context(|| format!("installing {}", package.display()))?;
     progress(total, total);
     Ok(DownloadResult::Downloaded(package))
+}
+
+/// Move `remote` to its repository's current head when the commit the card
+/// pins is gone. GGUF publishers squash their history (unsloth did, 2026-12),
+/// which turns every pinned URL into a 404 while the very same files sit at
+/// the new head. The move is made only when each blob there has the lock's
+/// sha256, so the package still gets exactly the bytes it was ported against;
+/// anything else is an error naming the file that changed.
+fn follow_rewritten_history(remote: &mut RemoteModel) -> Result<()> {
+    let Some(pinned) = remote.revision.clone() else { return Ok(()) };
+    let api = |revision: &str, query: &str| {
+        format!("https://huggingface.co/api/models/{}/revision/{revision}{query}", remote.repo)
+    };
+    match hf::agent().get(&api(&pinned, "")).call() {
+        Err(ureq::Error::Status(400 | 404, _)) => {}
+        // Present, or unreachable: the download reports the latter itself.
+        _ => return Ok(()),
+    }
+    let head = get_json(&api("main", "?blobs=true"))?;
+    let revision = rebase_on_head(remote, &head)?;
+    warn!(
+        repository = %remote.repo,
+        pinned = %pinned,
+        head = %revision,
+        "the pinned revision is gone; its files are unchanged at the head"
+    );
+    remote.revision = Some(revision);
+    Ok(())
+}
+
+/// The head commit `remote`'s blobs can be fetched from, given the Hub's
+/// `revision/main?blobs=true` answer: only if every one of them is there with
+/// the same sha256.
+fn rebase_on_head(remote: &RemoteModel, head: &Value) -> Result<String> {
+    let short = |rev: &str| rev.chars().take(10).collect::<String>();
+    let pinned = remote.revision.as_deref().unwrap_or_default();
+    let sha = head.get("sha").and_then(Value::as_str).context("the Hub named no head commit")?;
+    let siblings = head.get("siblings").and_then(Value::as_array).cloned().unwrap_or_default();
+    for blob in &remote.blobs {
+        let at_head = siblings
+            .iter()
+            .find(|s| s.get("rfilename").and_then(Value::as_str) == Some(blob.file.as_str()))
+            .and_then(|s| s.pointer("/lfs/sha256"))
+            .and_then(Value::as_str);
+        let wanted = blob.oid.strip_prefix("sha256:").unwrap_or(&blob.oid);
+        if at_head != Some(wanted) {
+            bail!(
+                "{}@{} no longer exists on the Hub, and {} {} at its head; \
+                 this package needs a new port",
+                remote.repo,
+                short(pinned),
+                blob.file,
+                if at_head.is_some() { "has changed" } else { "is missing" },
+            );
+        }
+    }
+    Ok(sha.to_string())
 }
 
 /// The snapshot directory a downloaded file sits in: its path with the file's
@@ -401,6 +460,46 @@ mod tests {
             ]
         );
         assert!(cache_targets_in(Path::new("/hub"), &card, None).is_empty());
+    }
+
+    #[test]
+    fn a_squashed_history_is_followed_only_to_identical_files() {
+        let remote = RemoteModel {
+            repo: "o/q".into(),
+            revision: Some("gone".into()),
+            file: Some("Q/a-00001-of-00002.gguf".into()),
+            blobs: vec![
+                RemoteBlob {
+                    oid: "aa".into(),
+                    size_bytes: 1,
+                    file: "Q/a-00001-of-00002.gguf".into(),
+                },
+                RemoteBlob { oid: "bb".into(), size_bytes: 1, file: "mmproj.gguf".into() },
+            ],
+            mtp_file: None,
+            dflash_file: None,
+            projector_file: None,
+            downloads: 0,
+            likes: 0,
+            gated: false,
+        };
+        let head = |mmproj: &str| {
+            serde_json::json!({"sha": "new", "siblings": [
+                {"rfilename": "README.md"},
+                {"rfilename": "Q/a-00001-of-00002.gguf", "lfs": {"sha256": "aa", "size": 1}},
+                {"rfilename": "mmproj.gguf", "lfs": {"sha256": mmproj, "size": 1}}
+            ]})
+        };
+        assert_eq!(rebase_on_head(&remote, &head("bb")).unwrap(), "new");
+        let changed = rebase_on_head(&remote, &head("cc")).unwrap_err().to_string();
+        assert!(
+            changed.contains("o/q@gone") && changed.contains("mmproj.gguf has changed"),
+            "{changed}"
+        );
+        let mut missing = head("bb");
+        missing["siblings"].as_array_mut().unwrap().pop();
+        let missing = rebase_on_head(&remote, &missing).unwrap_err().to_string();
+        assert!(missing.contains("mmproj.gguf is missing"), "{missing}");
     }
 
     #[test]
