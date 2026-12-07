@@ -1,23 +1,17 @@
-//! Loom's online catalogs, cached on disk (ADR-024).
+//! Loom's online catalog, cached on disk (ADR-024).
 //!
-//! Two sources list packages that can be fetched:
+//! The packages that can be fetched are the community ports of the `loom-fun`
+//! organization on the Hugging Face Hub, one repository per package. The
+//! organization listing gives each repository's commit; its card, lock and
+//! `info.json` are read at that commit, and kept until the commit changes.
 //!
-//! * **`loom-fun`** — community ports on the Hugging Face Hub, one repository
-//!   per package. The organization listing gives each repository's commit;
-//!   its card, lock and `info.json` are read at that commit, and kept until the
-//!   commit changes.
-//! * **`sdk`** — the catalog pinned to the installed SDK, as
-//!   `loom-fetch --list --json` reports it: a GitHub snapshot whose cards sit
-//!   beside its `catalog.json`.
-//!
-//! Reading both costs a few hundred small requests the first time, so it never
+//! Reading it all costs a few hundred small requests the first time, so it never
 //! happens on the UI thread or at startup: the catalog is served from
 //! `loom-catalog.json` in llmctl's cache directory, and refreshed from a
 //! catalog worker when it is missing, older than [`TTL`], or the user asks.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::process::Command as ProcCommand;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -34,16 +28,12 @@ pub const CACHE_FILE: &str = "loom-catalog.json";
 const TTL_SECS: u64 = 6 * 3600;
 /// The Hub organization publishing community ports.
 pub const HUB_ORG: &str = "loom-fun";
-/// The browser group for the SDK's own catalog.
-pub const SDK_GROUP: &str = "sdk";
 /// How many per-repository reads run at once.
 const PARALLEL: usize = 8;
 
 /// One package that can be fetched.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
-    /// The browser group: [`HUB_ORG`] or [`SDK_GROUP`].
-    pub group: String,
     /// Where the package goes once installed: `models/loom/<owner>/<repo>`.
     pub owner: String,
     pub repo: String,
@@ -63,9 +53,6 @@ pub struct Entry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Cache {
     pub fetched_unix: u64,
-    /// The SDK snapshot the `sdk` entries were read from.
-    #[serde(default)]
-    pub sdk_revision: Option<String>,
     pub entries: Vec<Entry>,
 }
 
@@ -98,35 +85,18 @@ pub fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Read both catalogs again, reusing what `previous` already holds for
-/// anything that has not changed. A source that cannot be read keeps its
-/// previous entries rather than vanishing from the browser.
-pub fn refresh(previous: Option<&Cache>, fetch_binary: Option<&Path>) -> Cache {
-    let kept = |group: &str| -> Vec<Entry> {
-        previous
-            .map(|cache| cache.entries.iter().filter(|e| e.group == group).cloned().collect())
-            .unwrap_or_default()
-    };
-    let mut entries = match hub_entries(previous) {
+/// Read the catalog again, reusing what `previous` already holds for any
+/// repository whose commit has not changed. If the Hub cannot be read, the
+/// previous entries stay rather than vanishing from the browser.
+pub fn refresh(previous: Option<&Cache>) -> Cache {
+    let entries = match hub_entries(previous) {
         Ok(entries) => entries,
         Err(err) => {
             warn!(%err, "could not read the loom-fun catalog");
-            kept(HUB_ORG)
+            previous.map(|cache| cache.entries.clone()).unwrap_or_default()
         }
     };
-    let mut sdk_revision = previous.and_then(|cache| cache.sdk_revision.clone());
-    match fetch_binary.map(|binary| sdk_entries(binary, previous)) {
-        Some(Ok((revision, sdk))) => {
-            sdk_revision = revision;
-            entries.extend(sdk);
-        }
-        Some(Err(err)) => {
-            warn!(%err, "could not read the Loom SDK catalog");
-            entries.extend(kept(SDK_GROUP));
-        }
-        None => entries.extend(kept(SDK_GROUP)),
-    }
-    Cache { fetched_unix: now_unix(), sdk_revision, entries }
+    Cache { fetched_unix: now_unix(), entries }
 }
 
 /// One repository as the Hub's organization listing gives it.
@@ -151,12 +121,7 @@ fn hub_entries(previous: Option<&Cache>) -> Result<Vec<Entry>> {
             cache
                 .entries
                 .iter()
-                .filter_map(|entry| match &entry.source {
-                    LoomSource::Hub { repo, revision } => {
-                        Some(((repo.as_str(), revision.as_str()), entry))
-                    }
-                    LoomSource::Sdk { .. } => None,
-                })
+                .map(|entry| ((entry.source.repo.as_str(), entry.source.revision.as_str()), entry))
                 .collect()
         })
         .unwrap_or_default();
@@ -182,10 +147,9 @@ fn hub_entries(previous: Option<&Cache>) -> Result<Vec<Entry>> {
         };
         let name = repo.rsplit('/').next().unwrap_or(&repo).to_string();
         Some(Entry {
-            group: HUB_ORG.into(),
             owner: HUB_ORG.into(),
             repo: name,
-            source: LoomSource::Hub { repo: repo.clone(), revision: sha.clone() },
+            source: LoomSource { repo: repo.clone(), revision: sha.clone() },
             description: None,
             modified: modified.as_deref().and_then(parse_iso_date),
             lock: file("model.json.lock").ok(),
@@ -196,67 +160,6 @@ fn hub_entries(previous: Option<&Cache>) -> Result<Vec<Entry>> {
     entries.extend(fetched.into_iter().flatten());
     entries.sort_by_key(|entry| entry.repo.to_lowercase());
     Ok(entries)
-}
-
-/// `loom-fetch --list --json`: the SDK's pinned catalog.
-#[derive(Debug, Deserialize)]
-struct SdkCatalog {
-    #[serde(default)]
-    snapshot: Option<SdkSnapshot>,
-    #[serde(default)]
-    models: serde_json::Map<String, Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SdkSnapshot {
-    location: String,
-    #[serde(default)]
-    revision: Option<String>,
-}
-
-fn sdk_entries(binary: &Path, previous: Option<&Cache>) -> Result<(Option<String>, Vec<Entry>)> {
-    let output = ProcCommand::new(binary)
-        .args(["--list", "--json", "--no-input", "--quiet"])
-        .output()
-        .context("running loom-fetch --list")?;
-    anyhow::ensure!(output.status.success(), "loom-fetch --list exited with {}", output.status);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let json = stdout.find('{').map(|start| &stdout[start..]).context("no JSON from loom-fetch")?;
-    let catalog: SdkCatalog = serde_json::from_str(json).context("parsing loom-fetch --list")?;
-    let snapshot = catalog.snapshot.context("the SDK catalog names no snapshot")?;
-    let base = snapshot.location.rsplit_once('/').map(|(base, _)| base).unwrap_or_default();
-
-    // Cards change only with the snapshot.
-    if let Some(cache) = previous
-        && cache.sdk_revision.is_some()
-        && cache.sdk_revision == snapshot.revision
-    {
-        let kept: Vec<Entry> =
-            cache.entries.iter().filter(|e| e.group == SDK_GROUP).cloned().collect();
-        if !kept.is_empty() {
-            return Ok((snapshot.revision, kept));
-        }
-    }
-
-    let models: Vec<(String, Value)> = catalog.models.into_iter().collect();
-    let entries = parallel(models, |(id, listing)| {
-        let card_path = listing.get("card")?.as_str()?;
-        let card_url = format!("{base}/{card_path}");
-        let card = get_json(&card_url).ok()?;
-        let (owner, repo) = id.split_once('/').unwrap_or(("sdk", id.as_str()));
-        Some(Entry {
-            group: SDK_GROUP.into(),
-            owner: owner.into(),
-            repo: repo.into(),
-            source: LoomSource::Sdk { model: id.clone(), card: card_url.clone() },
-            description: listing.get("description").and_then(Value::as_str).map(str::to_string),
-            modified: None,
-            lock: get_json(&format!("{card_url}.lock")).ok(),
-            info: None,
-            card,
-        })
-    });
-    Ok((snapshot.revision, entries.into_iter().flatten().collect()))
 }
 
 fn get(url: &str) -> Result<ureq::Response> {
@@ -531,17 +434,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "reads the live Hub and runs loom-fetch"]
-    fn reads_both_live_catalogs() {
-        let fetch = crate::runtime::resolve_binary("loom-fetch");
-        let cache = refresh(None, fetch.as_deref());
-        let hub = cache.entries.iter().filter(|e| e.group == HUB_ORG).count();
-        let sdk = cache.entries.iter().filter(|e| e.group == SDK_GROUP).count();
+    #[ignore = "reads the live Hub"]
+    fn reads_the_live_catalog() {
+        let cache = refresh(None);
+        let hub = cache.entries.len();
         assert!(hub > 10, "{hub} loom-fun packages");
-        assert!(fetch.is_none() || sdk > 0, "{sdk} SDK packages");
         let qwen = cache.entries.iter().find(|e| e.repo == "unsloth-Qwen3-0.6B-loom").unwrap();
         assert!(qwen.lock.is_some() && qwen.info.is_some());
-        let again = refresh(Some(&cache), None);
+        let again = refresh(Some(&cache));
         assert_eq!(again.entries.len(), cache.entries.len());
     }
 }

@@ -60,7 +60,7 @@ How it works: [ADR-022](docs/decisions.md).
     XDNA2 NPU. One model at a time: the NPU admits a single client.
   - [Loom](https://rocm.github.io/hrx-system/loom/) — `loom-serve` and
     `loom-fetch` (`pip install 'hrx-loom[hf]'`). Browses and downloads the
-    [loom-fun](https://huggingface.co/loom-fun) ports and the SDK's catalog.
+    [loom-fun](https://huggingface.co/loom-fun) ports.
 - Rust (edition 2024) to build from source.
 
 ## Install

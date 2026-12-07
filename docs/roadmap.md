@@ -557,10 +557,10 @@ quantization, modalities, template tool/reasoning support, build,
       HTTP telemetry (`session::telemetry`) for the Monitor, HTTP/1.1 probe,
       `--flag=value` / `--listen=` in `/proc` matching and port rewriting
 - [x] 9.2 Catalogs and downloads: `online ▸ loom-fun` (Hub listing, cards
-      cached per commit) and `online ▸ sdk` (`loom-fetch --list`), disk-cached
-      and refreshed on a worker; downloads fetch the preset's weights through
-      llmctl's Hub downloader, then `loom-fetch --origin=…` installs the
-      package; deletion of `package/` and `serve/`
+      cached per commit), disk-cached and refreshed on a worker; downloads
+      fetch the preset's weights through llmctl's Hub downloader, then
+      `loom-fetch --origin=…` installs the package; deletion of `package/` and
+      `serve/`
 - [ ] 9.3 Follow-ups: smoke-test the debug relay with a Loom session; choose
       the preset to fetch (only `chat`/first today); show `info.json` in the
       preview (features, memory, test gates for the local GPU via a gate-name

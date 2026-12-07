@@ -131,21 +131,11 @@ fn installed_by_default() -> bool {
     true
 }
 
-/// Where a Loom package comes from: a Hub repository at a revision, or a model
-/// of the catalog pinned to the installed SDK.
+/// Where a Loom package comes from: a Hub repository at a revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-pub enum LoomSource {
-    Hub {
-        repo: String,
-        revision: String,
-    },
-    /// `card` is the URL of the model's card in the SDK's catalog snapshot;
-    /// its lock sits beside it as `<card>.lock`.
-    Sdk {
-        model: String,
-        card: String,
-    },
+pub struct LoomSource {
+    pub repo: String,
+    pub revision: String,
 }
 
 /// One preset of a Loom card, with the execution capacities it sets.

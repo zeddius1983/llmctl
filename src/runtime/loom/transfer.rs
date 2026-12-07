@@ -57,13 +57,8 @@ struct Plan {
 
 impl Plan {
     fn read(source: &LoomSource) -> Result<Self> {
-        let (card_url, lock_url) = match source {
-            LoomSource::Hub { repo, revision } => (
-                hf::resolve_url(repo, revision, "model.json"),
-                hf::resolve_url(repo, revision, "model.json.lock"),
-            ),
-            LoomSource::Sdk { card, .. } => (card.clone(), format!("{card}.lock")),
-        };
+        let card_url = hf::resolve_url(&source.repo, &source.revision, "model.json");
+        let lock_url = hf::resolve_url(&source.repo, &source.revision, "model.json.lock");
         let card = get_json(&card_url)?;
         let preset = catalog::default_preset(&card).context("the model card names no preset")?;
         // A package without a lock still installs; loom-fetch fetches its
@@ -184,11 +179,10 @@ fn fetch_argv(
     output: &Path,
     origins: &[(String, PathBuf)],
 ) -> Vec<String> {
-    let mut argv = vec![fetch.display().to_string()];
-    match source {
-        LoomSource::Hub { repo, revision } => argv.push(format!("huggingface:{repo}@{revision}")),
-        LoomSource::Sdk { model, .. } => argv.push(format!("--model={model}")),
-    }
+    let mut argv = vec![
+        fetch.display().to_string(),
+        format!("huggingface:{}@{}", source.repo, source.revision),
+    ];
     argv.push(format!("--preset={preset}"));
     argv.push(format!("--output={}", output.display()));
     for (name, dir) in origins {
@@ -300,8 +294,8 @@ mod tests {
     }
 
     #[test]
-    fn the_fetch_names_the_source_preset_output_and_origins() {
-        let hub = LoomSource::Hub { repo: "loom-fun/x-loom".into(), revision: "abc".into() };
+    fn the_fetch_names_the_repository_preset_output_and_origins() {
+        let hub = LoomSource { repo: "loom-fun/x-loom".into(), revision: "abc".into() };
         let argv = fetch_argv(
             Path::new("/bin/loom-fetch"),
             &hub,
@@ -323,9 +317,6 @@ mod tests {
                 "--quiet",
             ]
         );
-        let sdk = LoomSource::Sdk { model: "Qwen/Qwen3.8-27B".into(), card: String::new() };
-        let argv = fetch_argv(Path::new("loom-fetch"), &sdk, "chat", Path::new("/o"), &[]);
-        assert_eq!(argv[1], "--model=Qwen/Qwen3.8-27B");
     }
 
     #[test]

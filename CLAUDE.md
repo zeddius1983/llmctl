@@ -64,7 +64,7 @@ src/
                  flm.rs (FastFlowLM: flm discovery+validate, catalog, options,
                  resumable Hub downloads),
                  loom.rs (Loom: package scan, deployment documents, /logz telemetry),
-                 loom/catalog.rs (cached loom-fun + SDK catalogs), loom/transfer.rs
+                 loom/catalog.rs (cached loom-fun catalog), loom/transfer.rs
                  (weights via the Hub downloader, then loom-fetch)
   relay/         the debug relay (`llmctl relay …`): mod.rs (HTTP forwarder),
                  transcript.rs (JSONL events + reply assembly across API dialects)

@@ -1517,18 +1517,24 @@ The spike ran SDK 0.3.0 (`~/.local/bin/loom-*`, distrobox wrappers into
   real process behind a distrobox wrapper (found by its `--output=` argument).
 - *Preset:* `chat` when the card has one, else the first by name. serde_json
   sorts keys, so the card's own order is lost, and per-device presets
-  (`chat-r9700`, `cdna-text`) sort before or after it arbitrarily.
+  (`chat-r9700`, `chat-16gb`) sort before or after it arbitrarily.
+- *Device is an option, not a template.* `device` is an enum of the four Loom
+  drivers, edited in the selector; the app's probed-device list
+  (`--list-devices`) applies only to a free-form `device` like llama.cpp's. The
+  NPU's `pool_backing=fixed` is added by `build_command` when the profile leaves
+  `pool-backing` at `default`, so no per-device templates are needed.
 - *Catalogs* (`loom/catalog.rs`): `online ▸ loom-fun` from the Hub listing
   (`?author=loom-fun&expand[]=sha` — the plain listing omits the commit), with
   each repository's card, lock and `info.json` read at its commit and reused
-  until it changes; `online ▸ sdk ▸ <owner>` from `loom-fetch --list --json`,
-  whose cards sit beside the snapshot's `catalog.json`, reused while the
-  snapshot revision holds. Both are cached in `~/.cache/llmctl/loom-catalog.json`.
+  until it changes, cached in `~/.cache/llmctl/loom-catalog.json`. The SDK's own
+  catalog (`loom-fetch --list --json`, six models pinned to the SDK, mostly
+  embedding, speech and image) was offered as `online ▸ sdk` at first and
+  dropped (2026-12-07): too few chat models to earn a second source.
   The startup read (before the first frame) serves only the cache; a catalog
   worker refreshes it right after startup when it is missing or older than six
   hours (`RuntimeBackend::wants_background_refresh`), and on `F5`. A first read
-  takes ~23 s for 76 repositories. A source that fails keeps its previous
-  entries. An installed package is listed under `local` only, and takes its
+  takes ~23 s for 76 repositories. If the Hub cannot be read, the previous
+  entries stay. An installed package is listed under `local` only, and takes its
   source from the catalog (else from its card's `document` origin).
 - *Deletion* removes `package/` and `serve/`, keeping `profiles/`. The weights
   stay in the Hugging Face cache: llama.cpp's `huggingface` source lists them

@@ -126,7 +126,8 @@ pub static SPECS: &[OptionSpec] = &[
         default: "default",
         step: 1.0,
         description: "Device memory backing: elastic commits on demand (Loom's default), fixed \
-                      reserves up front. The NPU (xdna) needs fixed.",
+                      reserves up front. On the NPU (xdna), 'default' means fixed: it has no \
+                      elastic pools.",
     },
     OptionSpec {
         key: "memory",
@@ -213,13 +214,11 @@ fn cli_value(_key: &str, value: &str) -> String {
 /// Loom's option vocabulary bound to its CLI dialect.
 pub static SCHEMA: OptionSchema = OptionSchema { specs: SPECS, omit_token, is_flag, cli_value };
 
-/// Loom's built-in profile templates: mostly a choice of device, since a
-/// package's preset already carries tuned capacities.
+/// Loom's built-in profile templates. The device is an option, not a
+/// template: a package's preset already carries tuned capacities, and what the
+/// NPU additionally needs is applied by [`LoomBackend::build_command`].
 pub static TEMPLATES: &[Template] = &[
     Template { name: "Default", overrides: &[] },
-    Template { name: "NPU", overrides: &[("device", "xdna"), ("pool-backing", "fixed")] },
-    Template { name: "Vulkan", overrides: &[("device", "vulkan")] },
-    Template { name: "CPU", overrides: &[("device", "task")] },
     Template {
         name: "Low Memory",
         overrides: &[("workspace-idle-ms", "30000"), ("parameter-idle-ms", "300000")],
@@ -291,12 +290,12 @@ impl RuntimeBackend for LoomBackend {
         let mut cache = catalog::load(&cache_path);
         let stale = cache.as_ref().is_none_or(|c| c.is_stale(catalog::now_unix()));
         if !startup && (ctx.reload || stale) {
-            let fresh = catalog::refresh(cache.as_ref(), transfer::fetch_binary());
+            let fresh = catalog::refresh(cache.as_ref());
             catalog::save(&cache_path, &fresh);
             cache = Some(fresh);
         }
         let mut entries = cache.map(|c| c.entries).unwrap_or_default();
-        entries.sort_by_key(|entry| (entry.group.clone(), entry.repo.to_lowercase()));
+        entries.sort_by_key(|entry| entry.repo.to_lowercase());
         catalog_models(&root, &entries)
     }
 
@@ -407,6 +406,11 @@ impl RuntimeBackend for LoomBackend {
         {
             argv.push(format!("--preset={preset}"));
         }
+        // The NPU fails at startup with an elastic pool ("no native memory route
+        // supports the complete pool scope"), and elastic is Loom's default.
+        if value("device").starts_with("xdna") && value("pool-backing") == DEFAULT {
+            argv.push("--pool_backing=fixed".into());
+        }
         for opt in options {
             if !opt.spec.cli.starts_with("--")
                 || matches!(opt.spec.key, "device" | "host" | "port")
@@ -499,11 +503,7 @@ fn catalog_models(root: &Path, entries: &[catalog::Entry]) -> Vec<Model> {
         if installed.contains(&package) {
             continue;
         }
-        let mut catalog_path = vec![ONLINE_GROUP.to_string(), entry.group.clone()];
-        if entry.group == catalog::SDK_GROUP {
-            catalog_path.push(entry.owner.clone());
-        }
-        catalog_path.push(entry.repo.clone());
+        let catalog_path = vec![ONLINE_GROUP.to_string(), entry.owner.clone(), entry.repo.clone()];
         let card = Card {
             card: &entry.card,
             lock: entry.lock.as_ref(),
@@ -634,7 +634,7 @@ fn document_source(card: &Value) -> Option<LoomSource> {
     let (repo, revision) = rest.split_once("/resolve/")?;
     let revision = revision.trim_end_matches('/');
     (!repo.is_empty() && !revision.is_empty())
-        .then(|| LoomSource::Hub { repo: repo.into(), revision: revision.into() })
+        .then(|| LoomSource { repo: repo.into(), revision: revision.into() })
 }
 
 /// A model from a package's documents. An installed card keeps only the
@@ -1202,6 +1202,24 @@ mod tests {
     }
 
     #[test]
+    fn the_npu_gets_fixed_pools_unless_the_profile_says_otherwise() {
+        let root = temp_dir("npu");
+        let model = model_in(&root);
+        let argv = |options: &[OptionItem]| {
+            let ctx = LaunchContext::new("loom-serve", &model, options).unwrap();
+            backend().build_command(&ctx).argv
+        };
+        let fixed = "--pool_backing=fixed".to_string();
+        assert!(!argv(&defaults()).iter().any(|a| a.starts_with("--pool_backing")));
+        let npu = argv(&with(defaults(), "device", "xdna"));
+        assert_eq!(npu.iter().filter(|a| **a == fixed).count(), 1);
+        let elastic = with(with(defaults(), "device", "xdna"), "pool-backing", "elastic");
+        assert!(argv(&elastic).contains(&"--pool_backing=elastic".to_string()));
+        assert!(!argv(&elastic).contains(&fixed));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_non_text_package_is_served_whole_with_its_preset() {
         let root = temp_dir("embed");
         let mut model = model_in(&root);
@@ -1276,10 +1294,9 @@ mod tests {
 
     fn online_entry(owner: &str, repo: &str) -> catalog::Entry {
         catalog::Entry {
-            group: catalog::HUB_ORG.into(),
             owner: owner.into(),
             repo: repo.into(),
-            source: LoomSource::Hub { repo: format!("{owner}/{repo}"), revision: "abc".into() },
+            source: LoomSource { repo: format!("{owner}/{repo}"), revision: "abc".into() },
             card: serde_json::from_str(CARD_JSON).unwrap(),
             lock: Some(serde_json::from_str(LOCK_JSON).unwrap()),
             info: None,
@@ -1317,10 +1334,7 @@ mod tests {
         let source = local.loom().unwrap().source.clone();
         assert_eq!(
             source,
-            Some(LoomSource::Hub {
-                repo: "loom-fun/installed-loom".into(),
-                revision: "abc".into()
-            })
+            Some(LoomSource { repo: "loom-fun/installed-loom".into(), revision: "abc".into() })
         );
 
         let remote = &models[1];
@@ -1337,15 +1351,6 @@ mod tests {
         let ctx = LaunchContext::new("loom-serve", remote, &options).unwrap();
         assert!(backend.launch_blocker(&ctx).unwrap().contains("press d"));
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn an_sdk_package_sits_under_its_owner() {
-        let mut entry = online_entry("Qwen", "Qwen3-0.6B");
-        entry.group = catalog::SDK_GROUP.into();
-        entry.source = LoomSource::Sdk { model: "Qwen/Qwen3-0.6B".into(), card: String::new() };
-        let models = catalog_models(Path::new("/nonexistent"), &[entry]);
-        assert_eq!(models[0].catalog_path, ["online", "sdk", "Qwen", "Qwen3-0.6B"]);
     }
 
     #[test]
@@ -1369,7 +1374,7 @@ mod tests {
             "url": "https://huggingface.co/loom-fun/x-loom/resolve/7a98/"}}});
         assert_eq!(
             document_source(&card),
-            Some(LoomSource::Hub { repo: "loom-fun/x-loom".into(), revision: "7a98".into() })
+            Some(LoomSource { repo: "loom-fun/x-loom".into(), revision: "7a98".into() })
         );
         assert_eq!(document_source(&serde_json::json!({})), None);
     }
