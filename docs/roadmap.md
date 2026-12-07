@@ -561,12 +561,14 @@ quantization, modalities, template tool/reasoning support, build,
       fetch the preset's weights through llmctl's Hub downloader, then
       `loom-fetch --origin=…` installs the package; deletion of `package/` and
       `serve/`
-- [ ] 9.3 Follow-ups: smoke-test the debug relay with a Loom session; choose
-      the preset to fetch (only `chat`/first today); show `info.json` in the
-      preview (features, memory, test gates for the local GPU via a gate-name
-      table); update an installed package when its source moves on; NPU on this
-      box (registration fails with "XDNA image does not match the admitted
-      native context" on SDK 0.3.0) and NPU concurrency
+- [x] 9.3 Debug relay smoke-tested with a Loom session; a preset picker on
+      `d` (sizes, context, the publisher's quick-start preset for this GPU
+      preselected); a Details panel in the preview from `info.json` (features,
+      gates, memory and measured speeds for the local GPU, matched through
+      the KFD topology)
+- [ ] 9.4 Follow-ups: update an installed package when its source moves on;
+      NPU on this box (registration fails with "XDNA image does not match the
+      admitted native context" on SDK 0.3.0) and NPU concurrency
 
 ### Diffusion model support
 - [ ] Discover `llama-diffusion-cli` beside `llama-server` and on `$PATH`,

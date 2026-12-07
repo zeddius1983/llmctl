@@ -106,15 +106,25 @@ const SELECTOR_THRESHOLD: usize = 8;
 /// A modal single-select list (combo box) for large enums like chat-template:
 /// type to filter, arrows to move, Enter to pick — instead of blind cycling.
 pub struct Selector {
-    /// Option key the picked value applies to.
-    pub key: String,
+    /// What the picked value is for.
+    pub target: SelectorTarget,
     pub title: String,
     /// All enum variants, in registry order.
     pub variants: Vec<String>,
+    /// A dim second column beside each variant, by index; may be empty.
+    pub details: Vec<String>,
     /// Case-insensitive substring filter typed so far.
     pub filter: String,
     /// Cursor index into [`Self::filtered`].
     pub cursor: usize,
+}
+
+/// What a [`Selector`]'s pick applies to.
+pub enum SelectorTarget {
+    /// The value of the option with this key.
+    Option(String),
+    /// The preset this model is downloaded with.
+    Preset(Box<Model>),
 }
 
 pub struct ModelSearch {
@@ -167,6 +177,12 @@ impl Selector {
     /// The variant under the cursor, if any survives the filter.
     pub fn selected(&self) -> Option<&str> {
         self.filtered().get(self.cursor).copied()
+    }
+
+    /// The second column beside `variant`, if it has one.
+    pub fn detail(&self, variant: &str) -> Option<&str> {
+        let index = self.variants.iter().position(|v| v == variant)?;
+        self.details.get(index).map(String::as_str).filter(|d| !d.is_empty())
     }
 }
 
@@ -1554,9 +1570,30 @@ impl App {
     /// Start (or reveal) a download for the selected model — the `d` key.
     fn download_selected_model(&mut self) {
         let Some(model) = self.selected_model().cloned() else { return };
-        if let Some(transfer) =
-            self.browser.runtimes.selected().and_then(|backend| backend.model_transfer(&model))
-        {
+        let Some(backend) = self.browser.runtimes.selected().cloned() else { return };
+        // A transfer with forms to choose from asks which, unless it is
+        // already under way: then `d` reveals or resumes it as it stands.
+        let variants = backend.transfer_variants(&model);
+        let tracked = self.downloads.jobs.iter().any(|download| download.model_id == model.id);
+        if !variants.is_empty() && !tracked && backend.model_transfer(&model, None).is_some() {
+            let cursor = variants.iter().position(|v| v.recommended).unwrap_or(0);
+            self.modals.set_selector(Some(Selector {
+                title: format!("Download {} with preset", model.display_label()),
+                target: SelectorTarget::Preset(Box::new(model)),
+                details: variants
+                    .iter()
+                    .map(|v| {
+                        let star = if v.recommended { "★ " } else { "" };
+                        format!("{star}{}", v.detail)
+                    })
+                    .collect(),
+                variants: variants.into_iter().map(|v| v.name).collect(),
+                filter: String::new(),
+                cursor,
+            }));
+            return;
+        }
+        if let Some(transfer) = backend.model_transfer(&model, None) {
             self.download_backend_model(transfer);
             return;
         }
@@ -1649,6 +1686,18 @@ impl App {
     }
 
     /// Start a transfer prepared by the selected runtime.
+    /// Download `model` as the variant picked for it.
+    fn download_variant(&mut self, model: &Model, variant: &str) {
+        let transfer = self
+            .browser
+            .runtimes
+            .selected()
+            .and_then(|backend| backend.model_transfer(model, Some(variant)));
+        if let Some(transfer) = transfer {
+            self.download_backend_model(transfer);
+        }
+    }
+
     fn download_backend_model(&mut self, transfer: ModelTransfer) {
         let model = &transfer.model;
         // Already tracked: jump to it rather than starting a second transfer.
@@ -1682,7 +1731,10 @@ impl App {
         self.downloads.jobs.push(ModelDownload {
             id,
             model_id: model.id.clone(),
-            model: model.name.clone(),
+            model: match &transfer.variant {
+                Some(variant) => format!("{} · {variant}", model.name),
+                None => model.name.clone(),
+            },
             downloaded_bytes: 0,
             total_bytes: model.size_bytes,
             status: ModelDownloadStatus::Downloading,
@@ -2106,7 +2158,10 @@ impl App {
                 if let Some(sel) = self.modals.take_selector()
                     && let Some(value) = sel.selected().map(str::to_string)
                 {
-                    self.apply_option_value(&sel.key, value);
+                    match sel.target {
+                        SelectorTarget::Option(key) => self.apply_option_value(&key, value),
+                        SelectorTarget::Preset(model) => self.download_variant(&model, &value),
+                    }
                 }
             }
             _ => {
@@ -2154,7 +2209,8 @@ impl App {
             }
             self.modals.set_selector(Some(Selector {
                 title: "Select device".into(),
-                key: key.into(),
+                target: SelectorTarget::Option(key.into()),
+                details: Vec::new(),
                 cursor: variants.iter().position(|v| *v == current).unwrap_or(0),
                 variants,
                 filter: String::new(),
@@ -2170,7 +2226,8 @@ impl App {
                 if variants.len() > SELECTOR_THRESHOLD || key == "device" {
                     self.modals.set_selector(Some(Selector {
                         title: format!("Select {key}"),
-                        key: key.into(),
+                        target: SelectorTarget::Option(key.into()),
+                        details: Vec::new(),
                         variants: variants.iter().map(|v| (*v).to_string()).collect(),
                         filter: String::new(),
                         // Start on the current value.
@@ -2541,6 +2598,14 @@ impl App {
     }
 
     /// The selected catalog leaf. Directory nodes intentionally have no path.
+    /// What the selected runtime says about the hovered model.
+    pub fn selected_model_details(&self) -> Vec<crate::runtime::Detail> {
+        match (self.browser.runtimes.selected(), self.selected_model()) {
+            (Some(backend), Some(model)) => backend.model_details(model),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn selected_model(&self) -> Option<&Model> {
         self.browser.models.selected().filter(|m| m.is_model())
     }
@@ -3804,8 +3869,9 @@ mod tests {
 
     fn selector() -> Selector {
         Selector {
-            key: "chat-template".into(),
+            target: SelectorTarget::Option("chat-template".into()),
             title: "Select chat-template".into(),
+            details: Vec::new(),
             variants: ["default", "chatml", "llama2", "llama3", "mistral-v1", "zephyr"]
                 .into_iter()
                 .map(str::to_string)

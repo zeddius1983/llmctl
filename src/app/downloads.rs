@@ -290,8 +290,10 @@ impl DownloadManager {
                         .map_err(|error| error.to_string())
                 }
                 DownloadSource::Backend(transfer) => {
-                    (transfer.run)(&transfer.model, &cancelled, &mut { progress })
-                        .map_err(|error| error.to_string())
+                    (transfer.run)(&transfer.model, transfer.variant.as_deref(), &cancelled, &mut {
+                        progress
+                    })
+                    .map_err(|error| error.to_string())
                 }
             };
             match &result {

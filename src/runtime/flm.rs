@@ -328,7 +328,11 @@ impl RuntimeBackend for FlmBackend {
             .then(|| "its download did not finish; press d on the model to resume it".to_string())
     }
 
-    fn model_transfer(&self, model: &Model) -> Option<super::ModelTransfer> {
+    fn model_transfer(
+        &self,
+        model: &Model,
+        _variant: Option<&str>,
+    ) -> Option<super::ModelTransfer> {
         // `installed` is `flm`'s word, and an update llmctl did not finish can
         // leave it saying yes over a mix of two revisions; see [`unfinished`].
         if model.flm()?.installed && !unfinished(model) {
@@ -338,7 +342,8 @@ impl RuntimeBackend for FlmBackend {
             runtime: self.id(),
             model: Box::new(model.clone()),
             targets: model_dir(model).into_iter().collect(),
-            run: |model, cancelled, progress| {
+            variant: None,
+            run: |model, _variant, cancelled, progress| {
                 download(model, cancelled, progress)
                     .map(|outcome| match outcome {
                         DownloadOutcome::Downloaded(path) => {

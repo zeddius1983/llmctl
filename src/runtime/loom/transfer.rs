@@ -57,18 +57,27 @@ struct Plan {
 }
 
 impl Plan {
-    fn read(source: &LoomSource) -> Result<Self> {
+    fn read(source: &LoomSource, preset: Option<&str>) -> Result<Self> {
         let card_url = hf::resolve_url(&source.repo, &source.revision, "model.json");
         let lock_url = hf::resolve_url(&source.repo, &source.revision, "model.json.lock");
         let card = hf::get_json(&card_url)?;
         // A package without a lock still installs; loom-fetch fetches its
         // weights itself, slowly.
         let lock = hf::get_json(&lock_url).ok();
-        Self::new(card, lock.as_ref())
+        Self::new(card, lock.as_ref(), preset)
     }
 
-    fn new(card: Value, lock: Option<&Value>) -> Result<Self> {
-        let preset = catalog::default_preset(&card).context("the model card names no preset")?;
+    /// The plan for `preset`, or with none the card's default.
+    fn new(card: Value, lock: Option<&Value>, preset: Option<&str>) -> Result<Self> {
+        let preset = match preset {
+            Some(preset) => {
+                if card.get("presets").and_then(|presets| presets.get(preset)).is_none() {
+                    bail!("the model card has no preset {preset}");
+                }
+                preset.to_string()
+            }
+            None => catalog::default_preset(&card).context("the model card names no preset")?,
+        };
         let files =
             lock.map(|lock| catalog::preset_files(&card, lock, &preset)).unwrap_or_default();
         Ok(Self { card, preset, files })
@@ -118,12 +127,19 @@ impl Plan {
 /// through llama.cpp's `huggingface` source cannot pull weights out from under
 /// the transfer. Planned from the catalog's copy of the card and lock, which
 /// are pinned to the same revision the worker reads.
-pub fn cache_targets(card: &Value, lock: Option<&Value>) -> Vec<PathBuf> {
-    online::hugging_face_cache().map(|hub| cache_targets_in(&hub, card, lock)).unwrap_or_default()
+pub fn cache_targets(card: &Value, lock: Option<&Value>, preset: Option<&str>) -> Vec<PathBuf> {
+    online::hugging_face_cache()
+        .map(|hub| cache_targets_in(&hub, card, lock, preset))
+        .unwrap_or_default()
 }
 
-fn cache_targets_in(hub: &Path, card: &Value, lock: Option<&Value>) -> Vec<PathBuf> {
-    let Ok(plan) = Plan::new(card.clone(), lock) else { return Vec::new() };
+fn cache_targets_in(
+    hub: &Path,
+    card: &Value,
+    lock: Option<&Value>,
+    preset: Option<&str>,
+) -> Vec<PathBuf> {
+    let Ok(plan) = Plan::new(card.clone(), lock, preset) else { return Vec::new() };
     plan.hub_downloads()
         .into_iter()
         .flat_map(|(_, remote)| {
@@ -140,13 +156,14 @@ fn cache_targets_in(hub: &Path, card: &Value, lock: Option<&Value>) -> Vec<PathB
 /// Download and install `model`'s package. The transfer worker behind `d`.
 pub fn download(
     model: &Model,
+    preset: Option<&str>,
     cancelled: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<DownloadResult> {
     let loom = model.loom().context("not a Loom package")?;
     let source = loom.source.as_ref().context("this package does not say where it came from")?;
     let fetch = fetch_binary().context("loom-fetch was not found beside loom-serve or on PATH")?;
-    let plan = Plan::read(source)?;
+    let plan = Plan::read(source, preset)?;
     let total = plan.total().max(1);
 
     // The weights, into the Hugging Face cache.
@@ -435,15 +452,15 @@ mod tests {
     #[test]
     fn a_transfer_protects_the_cache_blobs_it_will_write() {
         let card = serde_json::json!({
-            "presets": {"chat": {"variant": "v"}},
-            "variants": {"v": {"weights": "@checkpoint/a.gguf"}},
+            "presets": {"chat": {"variant": "v"}, "big": {"variant": "w"}},
+            "variants": {"v": {"weights": "@checkpoint/a.gguf"}, "w": {"weights": "@checkpoint/unused.gguf"}},
             "origins": {"checkpoint": {"kind": "hf", "repository": "o/ckpt", "revision": "r1"}}
         });
         let lock = serde_json::json!({"files": [
             {"origin": "@checkpoint/a.gguf", "size": 10, "sha256": "aa"},
             {"origin": "@checkpoint/unused.gguf", "size": 10, "sha256": "bb"}
         ]});
-        let targets = cache_targets_in(Path::new("/hub"), &card, Some(&lock));
+        let targets = cache_targets_in(Path::new("/hub"), &card, Some(&lock), None);
         assert_eq!(
             targets,
             [
@@ -451,7 +468,19 @@ mod tests {
                 PathBuf::from("/hub/models--o--ckpt/blobs/aa"),
             ]
         );
-        assert!(cache_targets_in(Path::new("/hub"), &card, None).is_empty());
+        assert!(cache_targets_in(Path::new("/hub"), &card, None, None).is_empty());
+        assert_eq!(
+            cache_targets_in(Path::new("/hub"), &card, Some(&lock), Some("big")),
+            [
+                PathBuf::from("/hub/models--o--ckpt/blobs/bb.downloadInProgress"),
+                PathBuf::from("/hub/models--o--ckpt/blobs/bb"),
+            ],
+            "a chosen preset protects its own files"
+        );
+        assert!(
+            cache_targets_in(Path::new("/hub"), &card, Some(&lock), Some("gone")).is_empty(),
+            "a preset the card lacks plans nothing"
+        );
     }
 
     #[test]
