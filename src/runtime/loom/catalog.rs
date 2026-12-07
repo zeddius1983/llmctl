@@ -90,13 +90,20 @@ pub fn now_unix() -> u64 {
 /// Read the catalog again, reusing what `previous` already holds for any
 /// repository whose commit has not changed. If the Hub cannot be read, the
 /// previous entries stay rather than vanishing from the browser.
+///
+/// Only a complete read is stamped fresh. A failure keeps the old timestamp,
+/// so the next catalog pass tries again rather than taking it as fresh for a
+/// whole TTL.
 pub fn refresh(previous: Option<&Cache>) -> Cache {
+    let stamp = |complete: bool| match (complete, previous) {
+        (true, _) => now_unix(),
+        (false, Some(cache)) => cache.fetched_unix,
+        (false, None) => 0,
+    };
     match hub_entries(previous) {
-        Ok(entries) => Cache { fetched_unix: now_unix(), entries },
+        Ok((entries, complete)) => Cache { fetched_unix: stamp(complete), entries },
         Err(err) => {
             warn!(%err, "could not read the loom-fun catalog");
-            // The old timestamp, so the next catalog pass tries again rather
-            // than taking the failure as fresh for a whole TTL.
             previous.cloned().unwrap_or_default()
         }
     }
@@ -112,7 +119,8 @@ struct Listing {
     last_modified: Option<String>,
 }
 
-fn hub_entries(previous: Option<&Cache>) -> Result<Vec<Entry>> {
+/// The catalog's entries, and whether every repository could be read.
+fn hub_entries(previous: Option<&Cache>) -> Result<(Vec<Entry>, bool)> {
     // The plain listing omits the commit; `expand` asks for it.
     let url = format!(
         "https://huggingface.co/api/models?author={HUB_ORG}&limit={LISTING_LIMIT}\
@@ -148,29 +156,84 @@ fn hub_entries(previous: Option<&Cache>) -> Result<Vec<Entry>> {
         }
     }
     let fetched = parallel(missing, |(repo, sha, modified)| {
-        let file = |name: &str| hf::get_json(&hf::resolve_url(&repo, &sha, name));
-        let card = match file("model.json") {
-            Ok(card) => card,
-            Err(err) => {
-                debug!(%err, %repo, "skipping a loom-fun repository without a readable card");
-                return None;
-            }
-        };
-        let name = repo.rsplit('/').next().unwrap_or(&repo).to_string();
-        Some(Entry {
-            owner: HUB_ORG.into(),
-            repo: name,
-            source: LoomSource { repo: repo.clone(), revision: sha.clone() },
-            description: None,
-            modified: modified.as_deref().and_then(parse_iso_date),
-            lock: file("model.json.lock").ok(),
-            info: file("info.json").ok(),
-            card,
-        })
+        let outcome = read_entry(&repo, &sha, modified.as_deref());
+        (repo, outcome)
     });
-    entries.extend(fetched.into_iter().flatten());
+    Ok(assemble(entries, fetched, previous))
+}
+
+/// What reading one repository's files at a commit came to.
+#[derive(Debug)]
+enum Fetched {
+    Entry(Box<Entry>),
+    /// The Hub says it has no card: not a package.
+    NotAPackage,
+    /// A file could not be read just now.
+    Failed,
+}
+
+fn read_entry(repo: &str, sha: &str, modified: Option<&str>) -> Fetched {
+    let file = |name: &str| {
+        optional_json(&hf::resolve_url(repo, sha, name)).inspect_err(|err| {
+            warn!(%err, %repo, file = name, "could not read a loom-fun file");
+        })
+    };
+    let (Ok(card), Ok(lock), Ok(info)) =
+        (file("model.json"), file("model.json.lock"), file("info.json"))
+    else {
+        return Fetched::Failed;
+    };
+    let Some(card) = card else {
+        debug!(%repo, "skipping a loom-fun repository without a card");
+        return Fetched::NotAPackage;
+    };
+    Fetched::Entry(Box::new(Entry {
+        owner: HUB_ORG.into(),
+        repo: repo.rsplit('/').next().unwrap_or(repo).to_string(),
+        source: LoomSource { repo: repo.to_string(), revision: sha.to_string() },
+        description: None,
+        modified: modified.and_then(parse_iso_date),
+        lock,
+        info,
+        card,
+    }))
+}
+
+/// A Hub file: `None` when the Hub answers that it is not there (a 4xx other
+/// than rate limiting), an error when it could not be read.
+fn optional_json(url: &str) -> Result<Option<Value>> {
+    match hf::request(url).call() {
+        Ok(response) => response.into_json().map(Some).with_context(|| format!("parsing {url}")),
+        Err(ureq::Error::Status(code, _)) if (400..500).contains(&code) && code != 429 => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("GET {url}")),
+    }
+}
+
+/// The entries reused unchanged, plus those just read. A repository that could
+/// not be read keeps the entry `previous` had for it, at whatever commit, and
+/// leaves the catalog incomplete so that it is read again.
+fn assemble(
+    mut entries: Vec<Entry>,
+    fetched: Vec<(String, Fetched)>,
+    previous: Option<&Cache>,
+) -> (Vec<Entry>, bool) {
+    let mut complete = true;
+    for (repo, outcome) in fetched {
+        match outcome {
+            Fetched::Entry(entry) => entries.push(*entry),
+            Fetched::NotAPackage => {}
+            Fetched::Failed => {
+                complete = false;
+                let kept = previous
+                    .into_iter()
+                    .flat_map(|cache| &cache.entries)
+                    .find(|entry| entry.source.repo == repo);
+                entries.extend(kept.cloned());
+            }
+        }
+    }
     entries.sort_by_key(|entry| entry.repo.to_lowercase());
-    Ok(entries)
+    (entries, complete)
 }
 
 /// Run `work` over `items` on up to [`PARALLEL`] threads, keeping order.
@@ -342,6 +405,40 @@ pub fn hub_origins(card: &Value) -> HashMap<String, HubOrigin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(repo: &str, revision: &str) -> Entry {
+        Entry {
+            owner: HUB_ORG.into(),
+            repo: repo.into(),
+            source: LoomSource { repo: format!("{HUB_ORG}/{repo}"), revision: revision.into() },
+            description: None,
+            modified: None,
+            lock: None,
+            info: None,
+            card: Value::Null,
+        }
+    }
+
+    #[test]
+    fn a_repository_that_could_not_be_read_keeps_its_entry_and_is_read_again() {
+        let previous = Cache {
+            fetched_unix: 7,
+            entries: vec![entry("a", "old"), entry("b", "old"), entry("c", "old")],
+        };
+        let fetched = vec![
+            (format!("{HUB_ORG}/b"), Fetched::Failed),
+            (format!("{HUB_ORG}/c"), Fetched::NotAPackage),
+            (format!("{HUB_ORG}/d"), Fetched::Entry(Box::new(entry("d", "new")))),
+        ];
+        let (entries, complete) = assemble(vec![entry("a", "old")], fetched, Some(&previous));
+        let listed: Vec<_> =
+            entries.iter().map(|e| (e.repo.as_str(), e.source.revision.as_str())).collect();
+        assert_eq!(listed, [("a", "old"), ("b", "old"), ("d", "new")]);
+        assert!(!complete, "a failed read leaves the catalog stale");
+
+        let fetched = vec![(format!("{HUB_ORG}/d"), Fetched::Entry(Box::new(entry("d", "new"))))];
+        assert!(assemble(Vec::new(), fetched, None).1);
+    }
 
     /// The shape of `loom-fun/Qwen-Qwen4-35B-A3B-loom`: one variant serving
     /// two services, files from two Hub origins.
