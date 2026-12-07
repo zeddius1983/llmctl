@@ -22,6 +22,7 @@ mod transfer;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcCommand;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -233,6 +234,9 @@ pub struct LoomBackend {
     /// first frame, and must not wait on the network; later reads run on a
     /// catalog worker and may refresh the online catalog.
     started: AtomicBool,
+    /// The online catalog as the last read listed it, kept for what a
+    /// download will write (`model_transfer`).
+    entries: Mutex<Vec<catalog::Entry>>,
 }
 
 impl LoomBackend {
@@ -250,6 +254,7 @@ impl LoomBackend {
         transfer::set_fetch_binary(fetch);
         Self {
             started: AtomicBool::new(false),
+            entries: Mutex::default(),
             runtime: Runtime {
                 name: NAME.into(),
                 description: "AMD GPU/NPU inference via loom-serve".into(),
@@ -296,7 +301,9 @@ impl RuntimeBackend for LoomBackend {
         }
         let mut entries = cache.map(|c| c.entries).unwrap_or_default();
         entries.sort_by_key(|entry| entry.repo.to_lowercase());
-        catalog_models(&root, &entries)
+        let models = catalog_models(&root, &entries);
+        *self.entries.lock().unwrap_or_else(|e| e.into_inner()) = entries;
+        models
     }
 
     /// The online catalog is read off the UI thread; ask for that read at
@@ -307,16 +314,22 @@ impl RuntimeBackend for LoomBackend {
 
     fn model_transfer(&self, model: &Model) -> Option<super::ModelTransfer> {
         let loom = model.loom()?;
-        if loom.installed || loom.source.is_none() || transfer::fetch_binary().is_none() {
+        let source = loom.source.as_ref()?;
+        if loom.installed || transfer::fetch_binary().is_none() {
             return None;
+        }
+        let mut targets =
+            vec![transfer::scratch_dir(&model.catalog_dir), model.catalog_dir.join(PACKAGE_DIR)];
+        // The weights land in the Hugging Face cache first, where llama.cpp's
+        // `huggingface` source lists them under other ids.
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.iter().find(|entry| entry.source == *source) {
+            targets.extend(transfer::cache_targets(&entry.card, entry.lock.as_ref()));
         }
         Some(super::ModelTransfer {
             runtime: self.id(),
             model: Box::new(model.clone()),
-            targets: vec![
-                transfer::scratch_dir(&model.catalog_dir),
-                model.catalog_dir.join(PACKAGE_DIR),
-            ],
+            targets,
             run: transfer::download,
         })
     }
@@ -1289,7 +1302,11 @@ mod tests {
     }
 
     fn backend() -> LoomBackend {
-        LoomBackend { runtime: runtime(), started: AtomicBool::new(true) }
+        LoomBackend {
+            runtime: runtime(),
+            started: AtomicBool::new(true),
+            entries: Mutex::default(),
+        }
     }
 
     fn online_entry(owner: &str, repo: &str) -> catalog::Entry {

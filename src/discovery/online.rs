@@ -705,7 +705,7 @@ fn cached_file_in(hub: &Path, repo: &str, file: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn hugging_face_cache() -> Option<PathBuf> {
+pub(crate) fn hugging_face_cache() -> Option<PathBuf> {
     std::env::var_os("HF_HUB_CACHE")
         .or_else(|| std::env::var_os("HUGGINGFACE_HUB_CACHE"))
         .map(PathBuf::from)
@@ -1174,7 +1174,7 @@ fn reconcile_cache_link(link: &Path, target: &Path) -> Result<()> {
         .with_context(|| format!("copying cached model {}", link.display()))
 }
 
-fn cache_blob_paths_in(hub: &Path, repo: &str, oid: &str) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn cache_blob_paths_in(hub: &Path, repo: &str, oid: &str) -> Option<(PathBuf, PathBuf)> {
     let oid = oid.strip_prefix("sha256:").unwrap_or(oid);
     if oid.is_empty() || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;

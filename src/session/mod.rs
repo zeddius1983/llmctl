@@ -937,6 +937,10 @@ impl SessionManager {
             SessionStatus::Starting
         };
         session.requested_stop = false;
+        // A registration failure latched for the old process must not hide the
+        // replacement's: it would neither be logged nor stopped, and the
+        // session would sit in Starting on a server holding its device.
+        session.telemetry_failed = false;
         // The rates, the context fill and the read position belong to the
         // process that just went away. The replacement writes its own log from
         // byte zero and has said nothing yet about how fast it runs or how full
@@ -1653,6 +1657,8 @@ mod tests {
         });
         mgr.sessions[0].context.record(context::Reading::Size(16384));
         mgr.sessions[0].context.record(context::Reading::Used(9000));
+        // The old process failed to register its model and was stopped.
+        mgr.sessions[0].telemetry_failed = true;
 
         mgr.restart(0).expect("restart");
         assert!(mgr.poll_restarts().is_empty(), "no spawn errors expected");
@@ -1666,6 +1672,10 @@ mod tests {
             mgr.sessions[0].context,
             context::ContextFill::default(),
             "the replacement kept the old process's context fill"
+        );
+        assert!(
+            !mgr.sessions[0].telemetry_failed,
+            "the old process's failure would hide the replacement's"
         );
 
         sleep(Duration::from_millis(100));
