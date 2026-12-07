@@ -410,7 +410,31 @@ impl App {
         app.sync_session_selection();
         // Derive the whole chain from the initially-selected runtime.
         app.rebuild_below(Pane::Runtime);
+        app.refresh_stale_catalogs();
         app
+    }
+
+    /// Read again, on a catalog worker, the catalogs a runtime could only serve
+    /// from a cache at startup (Loom's online catalog).
+    fn refresh_stale_catalogs(&mut self) {
+        let ctx = CatalogCtx {
+            sources: &self.model_sources,
+            cache_path: &self.model_cache,
+            models_dir: &self.models_dir,
+            view: self.catalog_view,
+            reload: false,
+        };
+        let stale: Vec<RuntimeId> = self
+            .browser
+            .runtimes
+            .items
+            .iter()
+            .filter(|backend| backend.wants_background_refresh(&ctx))
+            .map(|backend| backend.id())
+            .collect();
+        for runtime in stale {
+            self.refresh_runtime_models(&runtime, false);
+        }
     }
 
     /// Run the draw/input loop until the user quits. A short poll timeout drives
@@ -696,6 +720,16 @@ impl App {
     fn catalog_title(&self, prefix: &[String]) -> String {
         match self.catalog_view_label() {
             Some(view) => view.to_string(),
+            // Sort orders belong to the Hub-wide browser; another runtime's
+            // `online` group (Loom's) is a fixed catalog with none.
+            None if !self
+                .browser
+                .runtimes
+                .selected()
+                .is_some_and(|backend| backend.supports_online_browse()) =>
+            {
+                "Model".into()
+            }
             None => model_catalog_title(prefix, self.online_sort),
         }
     }
@@ -2113,7 +2147,7 @@ impl App {
         let key = option.spec.key;
         let current = option.value.clone();
 
-        if key == "device" {
+        if self.is_probed_device(key) {
             let mut variants = vec![profiles::registry::DEFAULT.to_string()];
             if let Some(runtime) = self.browser.runtimes.selected() {
                 variants.extend(runtime.descriptor().devices.iter().cloned());
@@ -2132,7 +2166,8 @@ impl App {
         if let Some(spec) = backend.schema().spec(key) {
             use profiles::registry::OptionKind;
             if let OptionKind::Enum(variants) = spec.kind {
-                if variants.len() > SELECTOR_THRESHOLD {
+                // A device is a choice worth seeing whole, however few there are.
+                if variants.len() > SELECTOR_THRESHOLD || key == "device" {
                     self.modals.set_selector(Some(Selector {
                         title: format!("Select {key}"),
                         key: key.into(),
@@ -2164,6 +2199,12 @@ impl App {
         }));
     }
 
+    /// Whether `key` is a device chosen from what the runtime probed; see
+    /// [`probed_device`].
+    fn is_probed_device(&self, key: &str) -> bool {
+        self.browser.runtimes.selected().is_some_and(|backend| probed_device(backend.schema(), key))
+    }
+
     /// Reset the selected option to its resolved default (`d` in Options).
     /// Unlike `Home`, this restores the *resolved* default — the omit token for
     /// omittable options, but e.g. ctx/8 for ctx-size or the config host/port.
@@ -2182,7 +2223,7 @@ impl App {
     /// Increment/decrement the selected option in place (auto-saves).
     fn adjust_option(&mut self, dir: i32) {
         if let Some(option) = self.browser.options.selected()
-            && option.spec.key == "device"
+            && self.is_probed_device(option.spec.key)
         {
             let next = self
                 .browser
@@ -3462,6 +3503,17 @@ fn read_log_tail(path: &std::path::Path, max_lines: usize) -> Vec<String> {
     lines
 }
 
+/// Whether option `key` is a device picked from what the runtime probed —
+/// llama.cpp's free-form `device`, filled from `--list-devices` — rather than
+/// one of a fixed set the schema lists (Loom's `amdgpu`/`xdna`/`vulkan`/`task`),
+/// which the ordinary enum editor handles.
+fn probed_device(schema: &profiles::registry::OptionSchema, key: &str) -> bool {
+    key == "device"
+        && schema
+            .spec(key)
+            .is_some_and(|spec| !matches!(spec.kind, profiles::registry::OptionKind::Enum(_)))
+}
+
 /// Cycle through automatic device selection and the devices discovered from
 /// `llama-server --list-devices`, wrapping in either direction.
 fn cycle_device(devices: &[String], current: &str, dir: i32) -> String {
@@ -3879,6 +3931,16 @@ mod tests {
         assert_eq!(cycle_device(&devices, "Vulkan0", 1), "default");
         assert_eq!(cycle_device(&devices, "default", -1), "Vulkan0");
         assert_eq!(cycle_device(&devices, "ROCm0", -1), "default");
+    }
+
+    #[test]
+    fn only_a_free_form_device_is_picked_from_the_probed_list() {
+        assert!(probed_device(&crate::runtime::llama_cpp::SCHEMA, "device"));
+        assert!(
+            !probed_device(&crate::runtime::loom::SCHEMA, "device"),
+            "Loom's devices are its schema's enum, not a probed list"
+        );
+        assert!(!probed_device(&crate::runtime::llama_cpp::SCHEMA, "gpu-layers"));
     }
 
     #[test]

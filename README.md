@@ -5,15 +5,16 @@ watching local LLM inference servers — in the style of
 [Yazi](https://github.com/sxyazi/yazi), [Lazygit](https://github.com/jesseduffield/lazygit),
 and `systemctl`. **Never hand-type a complex inference-server command again.**
 
-> **Status:** v0.6.2, Linux. Runtimes: **llama.cpp + GGUF** (CPU/GPU) and
-> **FastFlowLM** (`flm`, AMD XDNA2 NPU).
+> **Status:** v0.6.2, Linux. Runtimes: **llama.cpp + GGUF** (CPU/GPU),
+> **FastFlowLM** (`flm`, AMD XDNA2 NPU) and **Loom** (`loom-serve`, AMD GPU
+> model packages).
 
 ![The session manager: a recording session, its live Monitor, and the requests it served](docs/media/sessions.png)
 
 ## Features
 
-- **One workflow for both runtimes** — browse, configure, launch and monitor
-  llama.cpp and FastFlowLM the same way.
+- **One workflow for every runtime** — browse, configure, launch and monitor
+  llama.cpp, FastFlowLM and Loom the same way.
 - **Yazi-style browser** — `Runtime ▸ source ▸ repository ▸ Model ▸ Profile ▸ Options`,
   all from the keyboard, with recursive search (`/`).
 - **Model discovery** — scans llama.cpp, Hugging Face, LM Studio and `~/models`;
@@ -57,6 +58,9 @@ How it works: [ADR-022](docs/decisions.md).
     `llama-cli` and `llama-bench` beside it enable chat (`C`) and benchmark (`b`).
   - [FastFlowLM](https://github.com/FastFlowLM/FastFlowLM) — `flm` and an AMD
     XDNA2 NPU. One model at a time: the NPU admits a single client.
+  - [Loom](https://rocm.github.io/hrx-system/loom/) — `loom-serve` and
+    `loom-fetch` (`pip install 'hrx-loom[hf]'`). Browses and downloads the
+    [loom-fun](https://huggingface.co/loom-fun) ports.
 - Rust (edition 2024) to build from source.
 
 ## Install
@@ -126,6 +130,10 @@ binary = "llama-server" # name on $PATH, or an absolute path
 
 [runtime.fastflowlm]
 binary = "flm"
+
+[runtime.loom]
+binary = "loom-serve"
+fetch_binary = "loom-fetch"
 
 [defaults]
 host = "127.0.0.1"

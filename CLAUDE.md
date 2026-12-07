@@ -62,7 +62,10 @@ src/
   runtime/       mod.rs (RuntimeBackend trait, CatalogCtx, LaunchContext, discover),
                  llama_cpp.rs (discovery, option table, /health), llama_cpp/command.rs (named requests),
                  flm.rs (FastFlowLM: flm discovery+validate, catalog, options,
-                 resumable Hub downloads)
+                 resumable Hub downloads),
+                 loom.rs (Loom: package scan, deployment documents, /logz telemetry),
+                 loom/catalog.rs (cached loom-fun catalog), loom/transfer.rs
+                 (weights via the Hub downloader, then loom-fetch)
   relay/         the debug relay (`llmctl relay …`): mod.rs (HTTP forwarder),
                  transcript.rs (JSONL events + reply assembly across API dialects)
   profiles/      registry.rs (OptionSchema + CLI rules), templates.rs
@@ -70,11 +73,16 @@ src/
                  (per-model YAML), mod.rs (resolution layering)
   session/       command.rs (argv/display), supervisor.rs (owned children, setsid/signals),
                  record.rs (session-<id>.json), proc.rs (/proc), health.rs (/health),
-                 debug.rs (transcript follower), mod.rs (SessionManager)
+                 telemetry.rs (HTTP telemetry polls), debug.rs (transcript follower),
+                 mod.rs (SessionManager)
   ui/            ratatui rendering (browser columns, Session Manager, log view, footer, prompts, help);
                  monitor.rs (the Session Manager's Monitor pane), debug.rs (its Debug pane)
 docs/            requirements, architecture, decisions (ADRs), roadmap
 ```
+
+Loom packages live in llmctl's tree at
+`~/.config/llmctl/models/loom/<owner>/<repo>/package/` (profiles beside it in
+`profiles/`, generated deployment documents in `serve/`).
 
 FastFlowLM keeps its own models under `~/.config/flm/models/` (or
 `$FLM_MODEL_PATH`); llmctl reads that catalog via `flm list --json` and never
@@ -106,6 +114,8 @@ legacy profile migration), `~/.cache/llmctl/` (models.json, llama-server.help.tx
   public port, the server on a private loopback port — ADR-022.
 - Hub downloads fetch up to four byte ranges in parallel over HTTP/2 into
   `<scratch>.from-<offset>` side pieces, merged at the end — ADR-023.
+- Loom packages launch through a generated deployment document; its Monitor
+  figures are polled from `/logz` rather than tailed from a log — ADR-024.
 
 ## Coding standards
 

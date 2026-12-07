@@ -6,6 +6,10 @@
 //! choice. What they share is the contract: `200` means loaded and ready,
 //! anything else on an open port means still starting. Keeping this hand-rolled
 //! avoids pulling an HTTP client into the tick loop.
+//!
+//! Requests are HTTP/1.1 with `Connection: close`. HTTP/1.0 would be enough,
+//! and llama.cpp and FastFlowLM answer it, but `loom-serve` drops an HTTP/1.0
+//! request without a response — the probe would never see it ready.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -43,7 +47,7 @@ pub fn probe(host: &str, port: u16, path: &str) -> Health {
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let req = format!("GET {path} HTTP/1.0\r\nHost: {connect_host}\r\nConnection: close\r\n\r\n");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {connect_host}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
         return Health::Loading; // connected but couldn't speak; treat as not-ready
     }
@@ -60,6 +64,51 @@ pub fn probe(host: &str, port: u16, path: &str) -> Health {
         }
         _ => Health::Loading,
     }
+}
+
+/// The most a [`get`] reads. Loom's `/logz` keeps 128 records, tens of KB.
+const BODY_LIMIT: usize = 4 << 20;
+
+/// `GET http://{host}:{port}{path}` with extra headers: the status code and the
+/// body, or `None` if the server could not be reached or answered nonsense.
+///
+/// For telemetry endpoints that answer with a plain, close-delimited body.
+/// Chunked responses are not decoded — no caller needs one.
+pub fn get(
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+) -> Option<(u16, String)> {
+    let connect_host = match host {
+        "0.0.0.0" | "::" | "" => "127.0.0.1",
+        other => other,
+    };
+    let addr = (connect_host, port).to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {connect_host}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    stream.take(BODY_LIMIT as u64).read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        // Loom 0.3.0 closes after the body. A chunked one carries framing
+        // lines the parsers skip without a word, so say so, once.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(path, "a telemetry endpoint answered chunked, which is not decoded")
+        });
+    }
+    Some((status, body.to_string()))
 }
 
 /// Is `port` free to bind on `127.0.0.1`? Used for auto port-conflict resolution.
@@ -137,6 +186,28 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::Instant;
+
+    #[test]
+    fn get_reads_status_and_body_and_sends_headers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = conn.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            conn.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n{\"a\":1}\n",
+            )
+            .unwrap();
+            request
+        });
+        let got = get("127.0.0.1", port, "/logz", &[("X-Loom-Model", "m")], Duration::from_secs(2));
+        assert_eq!(got, Some((503, "{\"a\":1}\n".to_string())));
+        let request = server.join().unwrap();
+        assert!(request.starts_with("GET /logz HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains("\r\nX-Loom-Model: m\r\n"), "{request}");
+    }
 
     #[test]
     fn workers_are_bounded_deduplicated_and_do_not_starve_queued_sessions() {

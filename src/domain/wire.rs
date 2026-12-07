@@ -58,6 +58,8 @@ pub(super) struct ModelFile {
     /// knows about, installed or not.
     #[serde(default)]
     pub flm: Option<FlmModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loom: Option<LoomModel>,
     /// Which runtime owns this model. Determines the profile-store namespace,
     /// so profiles never leak between runtimes.
     #[serde(default = "default_runtime")]
@@ -68,18 +70,21 @@ impl TryFrom<ModelFile> for Model {
     type Error = String;
 
     fn try_from(file: ModelFile) -> Result<Self, Self::Error> {
-        let entry = match (file.flm, file.remote) {
-            (Some(_), Some(_)) => {
-                return Err("a model cannot have both FastFlowLM and GGUF identities".into());
+        let entry = match (file.flm, file.loom, file.remote) {
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+                return Err(
+                    "a model can have only one of FastFlowLM, Loom and GGUF identities".into()
+                );
             }
-            (Some(flm), None) => CatalogEntry::Model(ModelSource::FastFlowLm(flm)),
-            (None, remote)
+            (Some(flm), None, None) => CatalogEntry::Model(ModelSource::FastFlowLm(flm)),
+            (None, Some(loom), None) => CatalogEntry::Model(ModelSource::Loom(loom)),
+            (None, None, remote)
                 if file.path.as_os_str().is_empty()
                     && remote.as_ref().and_then(|remote| remote.file.as_ref()).is_none() =>
             {
                 CatalogEntry::Directory { repository: remote }
             }
-            (None, remote) => CatalogEntry::Model(ModelSource::Gguf { remote }),
+            (None, None, remote) => CatalogEntry::Model(ModelSource::Gguf { remote }),
         };
         Ok(Self {
             entry,
@@ -107,14 +112,16 @@ impl TryFrom<ModelFile> for Model {
 
 impl From<Model> for ModelFile {
     fn from(model: Model) -> Self {
-        let (remote, flm) = match model.entry {
-            CatalogEntry::Directory { repository } => (repository, None),
-            CatalogEntry::Model(ModelSource::Gguf { remote }) => (remote, None),
-            CatalogEntry::Model(ModelSource::FastFlowLm(flm)) => (None, Some(flm)),
+        let (remote, flm, loom) = match model.entry {
+            CatalogEntry::Directory { repository } => (repository, None, None),
+            CatalogEntry::Model(ModelSource::Gguf { remote }) => (remote, None, None),
+            CatalogEntry::Model(ModelSource::FastFlowLm(flm)) => (None, Some(flm), None),
+            CatalogEntry::Model(ModelSource::Loom(loom)) => (None, None, Some(loom)),
         };
         Self {
             remote,
             flm,
+            loom,
             id: model.id,
             name: model.name,
             path: model.path,
@@ -194,6 +201,24 @@ mod tests {
         let restored: Model =
             serde_json::from_value(serde_json::to_value(&model).unwrap()).unwrap();
         assert!(restored.flm().is_some());
+        file["remote"] = serde_json::json!({"repo": "org/repo", "file": "model.gguf"});
+        assert!(serde_json::from_value::<Model>(file).is_err());
+    }
+
+    #[test]
+    fn a_loom_package_round_trips_and_cannot_also_be_a_gguf() {
+        let mut file = legacy();
+        file["path"] = serde_json::json!("/models/loom/acme/pkg/package");
+        file["loom"] = serde_json::json!({
+            "package": "acme/pkg", "model_id": "Acme/Pkg",
+            "presets": [{"name": "chat", "context_capacity": 4096}], "service_kind": "text"
+        });
+        let model: Model = serde_json::from_value(file.clone()).unwrap();
+        assert!(matches!(model.entry, CatalogEntry::Model(ModelSource::Loom(_))));
+        assert_eq!(model.profile_key(), "loom:acme/pkg");
+        let saved = serde_json::to_value(&model).unwrap();
+        let restored: Model = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.loom().unwrap().presets[0].context_capacity, Some(4096));
         file["remote"] = serde_json::json!({"repo": "org/repo", "file": "model.gguf"});
         assert!(serde_json::from_value::<Model>(file).is_err());
     }

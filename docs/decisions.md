@@ -1395,3 +1395,166 @@ the pieces once at the end, a few seconds of disk work per gigabyte. reqwest
 (hyper, h2, tokio) grows the release binary from 7.9 MB to 10.1 MB, and a second
 HTTP client sits beside ureq. The stream count is a constant, not a config option, until
 something needs it tuned.
+
+## ADR-024: Loom as a package-addressed runtime, launched through a deployment document
+
+**Status:** Accepted (2026-12-07). Phase 0 spike, Phase 9.1 (running
+installed packages) and Phase 9.2 (online catalogs and downloads).
+
+**Context:** [Loom](https://rocm.github.io/hrx-system/loom/) (`hrx-loom`,
+PyPI) is AMD's experimental compiler + runtime; `loom-serve` hosts models
+over an OpenAI-compatible HTTP API on CPU (`task`), AMD GPU (`amdgpu`), XDNA NPU
+(`xdna`) or Vulkan. A model is a **package** — a directory holding `model.json` (the
+card: programs, services, variants, named presets with `execution` capacities),
+`.loom` programs JIT-compiled at load, a tokenizer, and weights (usually an
+upstream GGUF). Community ports live on the Hub as `loom-fun/<owner>-<model>-loom`
+(76 repos on 2026-12-07, each with an `info.json` holding the card's features,
+native context, `memory_bytes` and per-device test gates); `loom-fetch --list
+--json` lists a separate curated catalog pinned to the installed SDK (6 models).
+
+The spike ran SDK 0.3.0 (`~/.local/bin/loom-*`, distrobox wrappers into
+`loom-box`, like `llama-server`) on Strix Halo (Radeon 8060S) and established:
+
+- `loom-fetch <src> --preset=P --output=DIR --no-input --json` installs a package.
+  A preset **must** be named under `--no-input` (else "select explicitly").
+  `model.json.lock` lists every payload file with `size` and `sha256`, so
+  progress can be measured against expected bytes. `--dry-run --json` gives the
+  plan without fetching. `--origin=checkpoint=<hf snapshot dir>` reuses a GGUF
+  already in the HF cache; `--materialize=share` installs symlinks into the
+  HF cache's content store (`hub/blobs/<xx>/<hash>`) instead of copies.
+- Packages built and gated under hrx-loom 0.1.0 served unchanged on 0.3.0. Cards
+  and `info.json` carry no minimum SDK version.
+- `loom-serve --device=amdgpu --listen=H:P --model=<dir>`: listener up in
+  ~0.5 s, the 0.6B model ready in ~1.5 s. The `{"event":"ready"}` line goes to
+  **stderr** (the docs say stdout), and means only "listener up".
+- Readiness: `/healthz` = listener; `/v1/ready` = 200 only once the model admits
+  inference. A registration that fails *after* startup (e.g. a context above the
+  model's limit: "llm requires … a context of at most 40960") leaves the process
+  running with `/v1/ready` at 503 forever — the error is only in `/v1/status`
+  (`data[].loom.registration == "failed"`, `data[].loom.error.message`). Failures
+  at startup (bad pool backing) exit with the reason on stderr.
+- Context is not a CLI flag. A deployment document passed as `--model=serve.json`
+  overrides it: `{"name": "<id>", "model": {"path": "<pkg>/model.json", "preset":
+  "chat"}, "definition": {"kind": "text", "context_capacity": 8192, "rows": 2,
+  "prefill_capacity": 2048, "max_tokens": 1024}}` — `/v1/models` then reports
+  `context_length: 8192`. `name` becomes the request model id; `/` is allowed,
+  so it can stay the card's `model.id`.
+- Throughput: `--heartbeat_ms` prints nothing to stdout/stderr, and no flag
+  makes the server log requests. `GET /logz` (with `X-Loom-Model` for one
+  model's records, `X-Loom-Cursor` to resume) returns JSONL: `epoch` records
+  time every scheduling step (`model_ns` for `prefill_tokens` or
+  `decode_tokens`), `request_stats` summarizes each finished request
+  (`first_token_ns`, `duration_ns`, `queue_ns`, `position`, its token
+  counters), and a `counters` snapshot closes each batch. The ring holds only
+  128 records — about 60 decoded tokens at 270 t/s — and lags the snapshot: a
+  request's last steps can arrive after `counters` already counts it finished.
+- `loom-serve` drops an HTTP/1.0 request without answering. llmctl's readiness
+  probe spoke HTTP/1.0 and now sends HTTP/1.1 with `Connection: close`.
+- Streaming chat with `stream_options.include_usage` ends with an OpenAI-style
+  usage chunk; the debug relay (ADR-022) needs no Loom dialect.
+- Process identity: the wrapper's pid is `podman exec`; the real
+  `/opt/loom/bin/loom-serve` runs under conmon in its own session, its cmdline
+  carrying the original argv (so the package/deployment path works as the
+  `/proc` token). SIGTERM to its process group shuts it down in < 0.5 s and the
+  wrapper exits with it.
+- Two `amdgpu` servers run side by side fine. On `xdna`, the default `elastic`
+  pool fails at startup ("no native memory route supports the complete pool
+  scope") — NPU needs `--pool_backing=fixed`. With it, the SDK's NPU model
+  (Qwen3-Embedding-0.6B) still failed to register on this box ("XDNA image does
+  not match the admitted native context"), alone or in pairs, so NPU concurrency
+  is unverified.
+- `loom-benchmark` benchmarks `.loom` kernels, not a served model. There is no
+  chat CLI.
+
+**Decision:**
+- *Backend.* `src/runtime/loom.rs`, `LoomBackend`, behind `RuntimeBackend`
+  (ADR-011). Binaries `loom-serve` and `loom-fetch` found as llama.cpp's are;
+  version parsed from the `loom-serve X.Y.Z (commit …)` line, tolerating
+  distrobox banners.
+- *Packages live in llmctl's tree:* `~/.config/llmctl/models/loom/<owner>/<repo>/`
+  holds `package/` (what `loom-fetch` installed, found by its `model.json`),
+  `profiles/` and `serve/` (generated deployments). One package per repository.
+- *Launch via a generated deployment document,* not bare `--model=<dir>`, so
+  context / rows / prefill / max_tokens are ordinary profile options. llmctl
+  writes it beside the session record, with `name` = the card's `model.id`, and
+  clamps `context_capacity` to the native context (`info.json`
+  `card.features.context.value.native`, else the preset's) before launch.
+  `--preset` is a per-model enum read from the card.
+- *Readiness* is `/v1/ready`. Until the model is ready, the telemetry poll
+  reads `/v1/status`; a `failed` registration writes `llmctl: the model failed
+  to load: <Loom's message>` into the session log and stops the server, so the
+  session ends Crashed with the reason in its Log pane and the device is freed.
+- *Throughput* comes from `session::telemetry`: for a runtime named in
+  `runtime::telemetry`, the session manager polls the server every 500 ms on a
+  worker thread, one poll in flight per session, straight to the server past
+  any debug relay. ADR-016's rule holds — the figures are the server's own,
+  fetched instead of tailed. Measurements and context used come from
+  `request_stats` (prompt = input − output tokens over the time to first token;
+  the rest of the output over the remaining time, queueing excluded). The live
+  rate comes from the batch's `epoch` records, and whether a request is
+  running from the `counters` snapshot alone, so late steps cannot revive a
+  finished request. Context size comes from `/v1/status`'s `context_length`.
+- *Endpoint and identity in Loom's spelling.* Flags are `--flag=value`;
+  `--device x` is rejected. `session::proc` accepts a model token as the value
+  of a `--flag=` argument and a port at the end of a `--flag=host:port`, and the
+  launch path rewrites `--listen=HOST:PORT` for port resolution and the debug
+  relay.
+- *Downloads split the work* (revised in 9.2 from "all through `loom-fetch`").
+  `loom-fetch` fetches weights through `huggingface_hub`, one HTTP/1.1 stream:
+  measured 2026-12-07 at 0.25–1.3 MB/s, a 45-minute ETA for a 769 MiB GGUF,
+  with no progress llmctl could read. So a transfer (`loom/transfer.rs`) reads
+  the card and lock at the source's revision, picks the preset's files (the
+  strings under its variant and service that name lock entries), downloads each
+  Hub origin's blobs with `online::download_model` — parallel ranges, resume,
+  real progress (ADR-023) — into the standard Hugging Face cache, then runs
+  `loom-fetch <source> --preset=P --output=<repo>/package.part
+  --origin=<name>=<snapshot> --materialize=share --no-input --json --quiet`.
+  `loom-fetch` still owns verification, origins, `.xz` unpacking and the card;
+  it links the cached weights instead of downloading them. The scratch
+  directory is renamed to `package/` only on success, so a half-installed
+  package is never scanned. Measured: 806 MB in 68 s, 1.1 GB in 31 s; an
+  interrupted transfer resumed. Cancelling stops `loom-fetch`, including the
+  real process behind a distrobox wrapper (found by its `--output=` argument).
+  When a card pins a commit the publisher has since squashed away (unsloth,
+  2026-12: every pinned URL a 404), the transfer moves that origin to the
+  repository's head, but only if each blob it needs has the lock's sha256
+  there; otherwise it fails naming the changed file.
+- *Preset:* `chat` when the card has one, else the first by name. serde_json
+  sorts keys, so the card's own order is lost, and per-device presets
+  (`chat-r9700`, `chat-16gb`) sort before or after it arbitrarily.
+- *Device is an option, not a template.* `device` is an enum of the four Loom
+  drivers, edited in the selector; the app's probed-device list
+  (`--list-devices`) applies only to a free-form `device` like llama.cpp's. The
+  NPU's `pool_backing=fixed` is added by `build_command` when the profile leaves
+  `pool-backing` at `default`, so no per-device templates are needed.
+- *Catalogs* (`loom/catalog.rs`): `online ▸ loom-fun` from the Hub listing
+  (`?author=loom-fun&expand[]=sha` — the plain listing omits the commit), with
+  each repository's card, lock and `info.json` read at its commit and reused
+  until it changes, cached in `~/.cache/llmctl/loom-catalog.json`. The SDK's own
+  catalog (`loom-fetch --list --json`, six models pinned to the SDK, mostly
+  embedding, speech and image) was offered as `online ▸ sdk` at first and
+  dropped (2026-12-07): too few chat models to earn a second source.
+  The startup read (before the first frame) serves only the cache; a catalog
+  worker refreshes it right after startup when it is missing or older than six
+  hours (`RuntimeBackend::wants_background_refresh`), and on `F5`. A first read
+  takes ~23 s for 76 repositories. If the Hub cannot be read, the previous
+  entries stay. An installed package is listed under `local` only, and takes its
+  source from the catalog (else from its card's `document` origin).
+- *Deletion* removes `package/` and `serve/`, keeping `profiles/`. The weights
+  stay in the Hugging Face cache: llama.cpp's `huggingface` source lists them
+  and deletes them with its share-aware plan (ADR-015), and another package
+  may link the same blob.
+- `chat_argv` and `bench_argv` are `None`. `single_session()` is false: the
+  trait cannot see the chosen device, and the NPU could not be exercised here.
+- Non-text packages (embeddings, speech, images) are served from the package
+  directory with `--preset=`; a deployment's `definition` is only known for
+  `kind: text`.
+
+**Consequences:** llmctl depends on `loom-fetch`'s CLI and JSON and on the
+card/lock layout to pick a preset's files; an SDK update can break either. A
+lock entry without a `sha256`, or an origin that is not a Hub repository, is
+left to `loom-fetch` and its slow path. Only the default preset can be fetched
+for now. Gate keys in `info.json` are device names (`strix-halo`,
+`radeon-r9700`, `gfx1201-16gb`) that still need a table to match the local GPU;
+`info.json` is cached but not yet shown. NPU support stays unverified until a
+Loom NPU model registers on this hardware.

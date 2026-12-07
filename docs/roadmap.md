@@ -16,6 +16,7 @@ Living status of the build. Update this when phases complete or scope shifts
 | 6 | Source-aware model catalog | ✅ Done |
 | 7 | Online Hugging Face catalog | ✅ Done |
 | 8 | Runtime backends + FastFlowLM (AMD NPU) | ✅ Done |
+| 9 | Loom runtime (ADR-024) | 🔶 9.1–9.2 done; follow-ups open |
 
 **v0.1.0 released** — Phases 0–3 (the MVP), plus extra launch options
 (`--no-mmap`, `--cache-type-k`/`-v`, speculative decoding) and a README, were
@@ -545,6 +546,27 @@ Not available: HTTP status codes and per-endpoint counts (no access log at any
 level; only the errors above). `/metrics` needs `--metrics`. `/props` (model
 quantization, modalities, template tool/reasoning support, build,
 `is_sleeping`) belongs in a future Engine view.
+
+### Phase 9 — Loom runtime (ADR-024, branch `feature/loom-runtime`)
+- [x] Phase 0 spike: fetch, serve, readiness, deployment overrides, `/logz`
+      throughput, `/proc` identity, shutdown, GPU concurrency (findings in ADR-024)
+- [x] 9.1 Run installed packages: `LoomBackend`, version discovery, package
+      scan under `models/loom/<owner>/<repo>/package`, schema and templates,
+      generated deployment document (context/rows/prefill/max-tokens),
+      `/v1/ready` readiness, failed registrations stopped with Loom's reason,
+      HTTP telemetry (`session::telemetry`) for the Monitor, HTTP/1.1 probe,
+      `--flag=value` / `--listen=` in `/proc` matching and port rewriting
+- [x] 9.2 Catalogs and downloads: `online ▸ loom-fun` (Hub listing, cards
+      cached per commit), disk-cached and refreshed on a worker; downloads
+      fetch the preset's weights through llmctl's Hub downloader, then
+      `loom-fetch --origin=…` installs the package; deletion of `package/` and
+      `serve/`
+- [ ] 9.3 Follow-ups: smoke-test the debug relay with a Loom session; choose
+      the preset to fetch (only `chat`/first today); show `info.json` in the
+      preview (features, memory, test gates for the local GPU via a gate-name
+      table); update an installed package when its source moves on; NPU on this
+      box (registration fails with "XDNA image does not match the admitted
+      native context" on SDK 0.3.0) and NPU concurrency
 
 ### Diffusion model support
 - [ ] Discover `llama-diffusion-cli` beside `llama-server` and on `$PATH`,

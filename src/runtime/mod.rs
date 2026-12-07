@@ -11,6 +11,7 @@
 
 pub mod flm;
 pub mod llama_cpp;
+pub mod loom;
 
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -29,6 +30,7 @@ use crate::session::record::DownloadRecord;
 
 pub use flm::FlmBackend;
 pub use llama_cpp::LlamaCppBackend;
+pub use loom::LoomBackend;
 
 /// Stable persistence/catalog identity, independent of selection and ordering.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -421,6 +423,15 @@ pub trait RuntimeBackend: Send + Sync {
         false
     }
 
+    /// Whether this runtime's catalog should be read again on a catalog worker
+    /// right after startup. The startup read happens before the first frame
+    /// and must not wait on the network, so a runtime whose catalog lives
+    /// online serves a cached copy then, and asks for this when that copy is
+    /// missing or stale.
+    fn wants_background_refresh(&self, _ctx: &CatalogCtx) -> bool {
+        false
+    }
+
     /// Whether the browser offers this runtime at all. One whose hardware the
     /// machine lacks and whose tool is not installed has nothing to offer, and
     /// listing it only invites a dead end; one that is merely not ready yet
@@ -466,6 +477,7 @@ pub fn templates_for(runtime: &str) -> &'static [Template] {
     match runtime {
         flm::NAME => flm::TEMPLATES,
         llama_cpp::NAME => llama_cpp::TEMPLATES,
+        loom::NAME => loom::TEMPLATES,
         _ => &[],
     }
 }
@@ -526,11 +538,22 @@ pub(crate) fn resolve_binary(binary: &str) -> Option<std::path::PathBuf> {
     std::env::split_paths(&path_var).map(|dir| dir.join(binary)).find(|p| p.is_file())
 }
 
+/// How to poll a runtime's request telemetry over HTTP, for one whose log
+/// says nothing about requests. Keyed by name like [`log_parsers`], because a
+/// session rediscovered from its record has no backend to ask.
+pub fn telemetry(runtime: &str) -> Option<crate::session::telemetry::Poll> {
+    match runtime {
+        loom::NAME => Some(loom::poll_telemetry),
+        _ => None,
+    }
+}
+
 /// Probe every known runtime, in display order.
 pub fn discover(config: &Config, paths: &Paths) -> Vec<Arc<dyn RuntimeBackend>> {
     let all: Vec<Arc<dyn RuntimeBackend>> = vec![
         Arc::new(LlamaCppBackend::discover(&config.runtime.llama_cpp, &paths.cache_dir)),
         Arc::new(FlmBackend::discover(&config.runtime.fastflowlm)),
+        Arc::new(LoomBackend::discover(&config.runtime.loom)),
     ];
     all.into_iter().filter(|backend| backend.listed()).collect()
 }
