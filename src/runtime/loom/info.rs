@@ -132,9 +132,8 @@ pub fn device_report(info: &Value, keys: &[String]) -> Option<DeviceReport> {
     // Sessions interleave partial measurements (some only of speculative
     // acceptance), so each figure comes from the newest session that has it.
     let sessions = device.pointer("/performance/sessions").and_then(Value::as_array);
-    report.decode = latest_rate(sessions, "decode");
-    report.prefill =
-        ["prefill_2k", "prefill_1k"].into_iter().find_map(|name| latest_rate(sessions, name));
+    report.decode = latest_rate(sessions, &["decode"]);
+    report.prefill = latest_rate(sessions, &["prefill_2k", "prefill_1k"]);
     Some(report)
 }
 
@@ -148,9 +147,13 @@ pub fn token_count(tokens: u64) -> String {
     }
 }
 
-/// Loom's figure for `name` from the newest of `sessions` that measured it.
-fn latest_rate(sessions: Option<&Vec<Value>>, name: &str) -> Option<f64> {
-    sessions?.iter().rev().find_map(|session| loom_rate(session.get("metrics"), name))
+/// Loom's figure from the newest of `sessions` that measured any of `names`,
+/// taking the first of them that session has.
+fn latest_rate(sessions: Option<&Vec<Value>>, names: &[&str]) -> Option<f64> {
+    sessions?
+        .iter()
+        .rev()
+        .find_map(|session| names.iter().find_map(|name| loom_rate(session.get("metrics"), name)))
 }
 
 /// Loom's own figure for one measured metric.
@@ -271,8 +274,8 @@ mod tests {
                     "memory_bytes": 45000000000u64,
                     "quick_start": {"preset": "chat"},
                     "performance": {"sessions": [
-                        {"metrics": {"decode": {"loom": 1.0}, "prefill_1k": {"loom": 2.0}}},
-                        {"metrics": {"decode": {"loom": 75.6}, "prefill_2k": {"loom": 3069.8}}},
+                        {"metrics": {"decode": {"loom": 1.0}, "prefill_2k": {"loom": 2.0}}},
+                        {"metrics": {"decode": {"loom": 75.6}, "prefill_1k": {"loom": 3069.8}}},
                         {"metrics": {"spec_acceptance": {"loom": 0.69}}}
                     ]}
                 }
@@ -295,7 +298,8 @@ mod tests {
         assert_eq!(
             (report.decode, report.prefill),
             (Some(75.6), Some(3069.8)),
-            "the newest session that measured them, past a partial one"
+            "the newest session that measured them, past a partial one, even where an \
+             older one has the preferred prefill length"
         );
         assert!(device_report(&info(), &["gfx1151".to_string()]).is_none());
 
