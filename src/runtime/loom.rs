@@ -17,6 +17,7 @@
 //!   polled off the UI thread (see [`poll_telemetry`]).
 
 mod catalog;
+mod info;
 mod transfer;
 
 use std::collections::HashSet;
@@ -240,6 +241,13 @@ pub struct LoomBackend {
 }
 
 impl LoomBackend {
+    /// Run `f` on the catalog entry `model` is, or was installed from.
+    fn with_entry<R>(&self, model: &Model, f: impl FnOnce(&catalog::Entry) -> R) -> Option<R> {
+        let package = &model.loom()?.package;
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.iter().find(|entry| format!("{}/{}", entry.owner, entry.repo) == *package).map(f)
+    }
+
     pub fn discover(cfg: &LoomConfig) -> Self {
         let binary_path = super::resolve_binary(&cfg.binary);
         if binary_path.is_none() {
@@ -312,26 +320,80 @@ impl RuntimeBackend for LoomBackend {
         catalog::load(&cache_path(ctx)).is_none_or(|c| c.is_stale(catalog::now_unix()))
     }
 
-    fn model_transfer(&self, model: &Model) -> Option<super::ModelTransfer> {
+    fn model_transfer(&self, model: &Model, variant: Option<&str>) -> Option<super::ModelTransfer> {
         let loom = model.loom()?;
-        let source = loom.source.as_ref()?;
-        if loom.installed || transfer::fetch_binary().is_none() {
+        if loom.installed || loom.source.is_none() || transfer::fetch_binary().is_none() {
             return None;
         }
         let mut targets =
             vec![transfer::scratch_dir(&model.catalog_dir), model.catalog_dir.join(PACKAGE_DIR)];
         // The weights land in the Hugging Face cache first, where llama.cpp's
         // `huggingface` source lists them under other ids.
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = entries.iter().find(|entry| entry.source == *source) {
-            targets.extend(transfer::cache_targets(&entry.card, entry.lock.as_ref()));
-        }
+        let cached = self.with_entry(model, |entry| {
+            transfer::cache_targets(&entry.card, entry.lock.as_ref(), variant)
+        });
+        targets.extend(cached.into_iter().flatten());
         Some(super::ModelTransfer {
             runtime: self.id(),
             model: Box::new(model.clone()),
             targets,
+            variant: variant.map(str::to_string),
             run: transfer::download,
         })
+    }
+
+    /// Each of the card's presets with what it downloads, when there is more
+    /// than one; the one the publisher starts this GPU on is recommended.
+    fn transfer_variants(&self, model: &Model) -> Vec<super::TransferVariant> {
+        if model.loom().is_none_or(|loom| loom.installed) {
+            return Vec::new();
+        }
+        self.with_entry(model, |entry| {
+            let Some(presets) = entry.card.get("presets").and_then(Value::as_object) else {
+                return Vec::new();
+            };
+            if presets.len() < 2 {
+                return Vec::new();
+            }
+            let recommended = recommended_preset(entry, info::local_gpu());
+            presets
+                .keys()
+                .map(|name| {
+                    let mut detail = Vec::new();
+                    if let Some(lock) = &entry.lock {
+                        let bytes: u64 = catalog::preset_files(&entry.card, lock, name)
+                            .iter()
+                            .map(|f| f.size)
+                            .sum();
+                        detail.push(crate::domain::human_size(bytes));
+                    }
+                    let context = entry
+                        .card
+                        .pointer(&format!(
+                            "/presets/{}/execution/context_capacity",
+                            catalog::pointer_escape(name)
+                        ))
+                        .and_then(Value::as_u64);
+                    if let Some(context) = context {
+                        detail.push(format!("{} context", info::token_count(context)));
+                    }
+                    super::TransferVariant {
+                        name: name.clone(),
+                        detail: detail.join(" · "),
+                        recommended: recommended.as_deref() == Some(name.as_str()),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The features, presets and — for this machine's GPU — the test gates,
+    /// memory and measured speeds the package's `info.json` records.
+    fn model_details(&self, model: &Model) -> Vec<super::Detail> {
+        let Some(loom) = model.loom() else { return Vec::new() };
+        let gpu = info::local_gpu();
+        self.with_entry(model, |entry| details(entry, loom, gpu)).unwrap_or_default()
     }
 
     /// The package directory and the deployment documents written for it.
@@ -496,6 +558,113 @@ fn cache_path(ctx: &CatalogCtx) -> PathBuf {
 /// Installed packages under `root`, then the online `entries` that are not
 /// installed. An installed package that the online catalog also lists takes
 /// its source from there, so it knows where an update would come from.
+/// The preset the publisher starts this machine's GPU on, if the card has it;
+/// else the card's own default.
+fn recommended_preset(entry: &catalog::Entry, gpu: Option<&info::LocalGpu>) -> Option<String> {
+    let quick_start = gpu
+        .zip(entry.info.as_ref())
+        .and_then(|(gpu, info)| info::device_report(info, &info::device_keys(gpu)))
+        .and_then(|report| report.preset)
+        .filter(|preset| {
+            entry.card.pointer(&format!("/presets/{}", catalog::pointer_escape(preset))).is_some()
+        });
+    quick_start.or_else(|| catalog::default_preset(&entry.card))
+}
+
+/// The detail panel's lines for a package listed as `entry`.
+fn details(
+    entry: &catalog::Entry,
+    loom: &LoomModel,
+    gpu: Option<&info::LocalGpu>,
+) -> Vec<super::Detail> {
+    use super::{Detail, Tone};
+    let mut lines = Vec::new();
+    let presets: Vec<&str> = if loom.installed {
+        loom.presets.iter().map(|p| p.name.as_str()).collect()
+    } else {
+        entry
+            .card
+            .get("presets")
+            .and_then(Value::as_object)
+            .map(|presets| presets.keys().map(String::as_str).collect())
+            .unwrap_or_default()
+    };
+    if !presets.is_empty() {
+        let label = if loom.installed { "Installed" } else { "Presets" };
+        lines.push(Detail::new(label, presets.join(", "), Tone::Plain));
+    }
+    let Some(info) = &entry.info else { return lines };
+    let report = gpu.and_then(|gpu| info::device_report(info, &info::device_keys(gpu)));
+    let features = info::features(info, report.as_ref().map(|r| r.key.as_str()));
+    if !features.is_empty() {
+        lines.push(Detail::new("Features", features.join(" · "), Tone::Plain));
+    }
+    let tested = info::tested_devices(info);
+    let Some(gpu) = gpu else {
+        if !tested.is_empty() {
+            lines.push(Detail::new("Tested on", tested.join(", "), Tone::Plain));
+        }
+        return lines;
+    };
+    let elsewhere =
+        if tested.is_empty() { String::new() } else { format!("; only {}", tested.join(", ")) };
+    let Some(report) = report else {
+        lines.push(Detail::new("Tested", format!("not on {}{elsewhere}", gpu.gfx), Tone::Bad));
+        return lines;
+    };
+    // A record without gates is a placeholder: its state says why.
+    if !report.gated {
+        let (verdict, tone) = match report.state.as_deref() {
+            Some("not_a_target") => ("not a target".to_string(), Tone::Bad),
+            Some("unsupported") => match report.required_bytes {
+                Some(bytes) => {
+                    (format!("unsupported, needs {}", crate::domain::human_size(bytes)), Tone::Bad)
+                }
+                None => ("unsupported".to_string(), Tone::Bad),
+            },
+            Some("supported") => ("supported, not measured".to_string(), Tone::Plain),
+            _ => (format!("not measured{elsewhere}"), Tone::Plain),
+        };
+        lines.push(Detail::new("Tested", format!("{}: {verdict}", report.key), tone));
+        if let Some(reason) = report.reason {
+            lines.push(Detail::new("Why", reason, Tone::Plain));
+        }
+        return lines;
+    }
+    let total = report.passed + report.failed.len();
+    let (verdict, tone) = if report.failed.is_empty() {
+        (format!("{}: {total} gates passed", report.key), Tone::Good)
+    } else {
+        (
+            format!(
+                "{}: {} of {total} gates failed ({})",
+                report.key,
+                report.failed.len(),
+                report.failed.join(", ")
+            ),
+            Tone::Bad,
+        )
+    };
+    lines.push(Detail::new("Tested", verdict, tone));
+    if let Some(bytes) = report.memory_bytes {
+        lines.push(Detail::new("Memory", crate::domain::human_size(bytes), Tone::Plain));
+    }
+    let speeds: Vec<String> = [("decode", report.decode), ("prefill", report.prefill)]
+        .into_iter()
+        .filter_map(|(phase, rate)| Some(format!("{phase} {:.0} t/s", rate?)))
+        .collect();
+    if !speeds.is_empty() {
+        lines.push(Detail::new("Measured", speeds.join(" · "), Tone::Plain));
+    }
+    if !loom.installed
+        && presets.len() > 1
+        && let Some(preset) = recommended_preset(entry, Some(gpu))
+    {
+        lines.push(Detail::new("Start with", preset, Tone::Plain));
+    }
+    lines
+}
+
 fn catalog_models(root: &Path, entries: &[catalog::Entry]) -> Vec<Model> {
     let mut models = scan(root);
     let installed: HashSet<String> =
@@ -1320,6 +1489,86 @@ mod tests {
             description: None,
             modified: Some(1),
         }
+    }
+
+    /// The Qwen4 card's shape: a portable preset and one for the R9700, with
+    /// `info.json` records for both devices.
+    fn two_preset_entry() -> catalog::Entry {
+        let mut entry = online_entry("loom-fun", "Qwen-Qwen4-35B-A3B-loom");
+        let chat = entry.card["presets"]["chat"].clone();
+        entry.card["presets"]["chat-r9700"] = chat;
+        entry.info = Some(serde_json::json!({
+            "card": {"features": {"tool_calling": {"status": "yes", "value": null}}},
+            "devices": {
+                "radeon-r9700": {
+                    "gates": {"golden": {"status": "pass"}},
+                    "quick_start": {"preset": "chat-r9700"}
+                },
+                "strix-halo": {
+                    "gates": {"golden": {"status": "pass"}, "agent": {"status": "fail"}},
+                    "memory_bytes": 45_000_000_000u64,
+                    "quick_start": {"preset": "chat"},
+                    "performance": {"sessions": [{"metrics": {"decode": {"loom": 75.6}}}]}
+                }
+            }
+        }));
+        entry
+    }
+
+    fn gpu(gfx: &str, gb: u64) -> info::LocalGpu {
+        info::LocalGpu { gfx: gfx.into(), memory_bytes: gb << 30 }
+    }
+
+    #[test]
+    fn the_recommended_preset_is_the_quick_start_for_this_gpu() {
+        let entry = two_preset_entry();
+        let preset = |gpu: Option<&info::LocalGpu>| recommended_preset(&entry, gpu);
+        assert_eq!(preset(Some(&gpu("gfx1201", 32))).as_deref(), Some("chat-r9700"));
+        assert_eq!(preset(Some(&gpu("gfx1151", 124))).as_deref(), Some("chat"));
+        assert_eq!(preset(Some(&gpu("gfx1150", 16))).as_deref(), Some("chat"), "untested: default");
+        assert_eq!(preset(None).as_deref(), Some("chat"));
+    }
+
+    #[test]
+    fn the_details_report_this_gpus_gates() {
+        let entry = two_preset_entry();
+        let model = catalog_models(Path::new("/nowhere"), std::slice::from_ref(&entry)).remove(0);
+        let loom = model.loom().unwrap();
+        let text = |details: Vec<super::super::Detail>| {
+            details.into_iter().map(|d| format!("{}: {}", d.label, d.value)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            text(details(&entry, loom, Some(&gpu("gfx1151", 124)))),
+            [
+                "Presets: chat, chat-r9700",
+                "Features: tools",
+                "Tested: strix-halo: 1 of 2 gates failed (agent)",
+                "Memory: 41.9 GB",
+                "Measured: decode 76 t/s",
+                "Start with: chat",
+            ]
+        );
+        assert_eq!(
+            text(details(&entry, loom, Some(&gpu("gfx1150", 16))))[2],
+            "Tested: not on gfx1150; only radeon-r9700, strix-halo"
+        );
+        assert_eq!(text(details(&entry, loom, None))[2], "Tested on: radeon-r9700, strix-halo");
+
+        let mut placeholders = entry.clone();
+        let devices = &mut placeholders.info.as_mut().unwrap()["devices"];
+        devices["gfx1201-16gb"] = serde_json::json!({"state": "not_measured"});
+        devices["radeon-r9700"] =
+            serde_json::json!({"state": "not_a_target", "reason": "no RDNA4 kernels"});
+        let shown = |gpu: &info::LocalGpu| text(details(&placeholders, loom, Some(gpu)));
+        assert_eq!(
+            shown(&gpu("gfx1201", 16))[2],
+            "Tested: gfx1201-16gb: not measured; only strix-halo",
+            "a record without gates is not a pass"
+        );
+        assert_eq!(
+            shown(&gpu("gfx1201", 32))[2..],
+            ["Tested: radeon-r9700: not a target", "Why: no RDNA4 kernels"]
+        );
     }
 
     #[test]

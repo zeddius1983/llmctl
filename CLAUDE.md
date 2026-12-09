@@ -65,7 +65,8 @@ src/
                  resumable Hub downloads),
                  loom.rs (Loom: package scan, deployment documents, /logz telemetry),
                  loom/catalog.rs (cached loom-fun catalog), loom/transfer.rs
-                 (weights via the Hub downloader, then loom-fetch)
+                 (weights via the Hub downloader, then loom-fetch),
+                 loom/info.rs (info.json features/gates, local GPU match)
   relay/         the debug relay (`llmctl relay …`): mod.rs (HTTP forwarder),
                  transcript.rs (JSONL events + reply assembly across API dialects)
   profiles/      registry.rs (OptionSchema + CLI rules), templates.rs

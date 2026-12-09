@@ -27,6 +27,7 @@ use crate::app::{
     SessionPane,
 };
 use crate::domain::human_size;
+use crate::runtime::{Detail, Tone};
 use crate::session::throughput::{Phase, format_rate};
 use crate::session::{Session, SessionStatus, format_uptime};
 
@@ -167,7 +168,23 @@ fn draw_browser(frame: &mut Frame, app: &mut App) {
         Pane::Model if app.selected_model().is_none() => {
             render_catalog_preview(frame, preview, app)
         }
-        Pane::Model => render_list(frame, preview, app, Pane::Profile, Role::Preview),
+        Pane::Model => {
+            let details = app.selected_model_details();
+            if details.is_empty() {
+                render_list(frame, preview, app, Pane::Profile, Role::Preview);
+            } else {
+                // The profiles keep the top, as long as they leave the
+                // details room to read.
+                let profiles = app.browser.profiles.items.len() as u16 + 2;
+                let wanted = details_height(&details, preview.width);
+                let top =
+                    profiles.min(preview.height.saturating_sub(wanted).max(preview.height / 3));
+                let [top_area, bottom_area] =
+                    Layout::vertical([Constraint::Length(top), Constraint::Min(0)]).areas(preview);
+                render_list(frame, top_area, app, Pane::Profile, Role::Preview);
+                render_details(frame, bottom_area, &details);
+            }
+        }
         Pane::Profile => render_list(frame, preview, app, Pane::Options, Role::Preview),
         Pane::Options => render_option_detail(frame, preview, app),
     }
@@ -328,6 +345,41 @@ fn render_catalog_preview(frame: &mut Frame, area: Rect, app: &App) {
         List::new(items)
             .block(pane_block(&app.catalog_preview_title(), false))
             .style(Style::default().dim()),
+        area,
+    );
+}
+
+/// Rows [`render_details`] needs at `width`, borders included.
+fn details_height(details: &[Detail], width: u16) -> u16 {
+    let inner = usize::from(width.saturating_sub(2)).max(1);
+    let label_width = details.iter().map(|d| d.label.width()).max().unwrap_or(0);
+    let rows: usize =
+        details.iter().map(|d| (label_width + 2 + d.value.width()).div_ceil(inner)).sum();
+    rows as u16 + 2
+}
+
+/// What the publisher says about the hovered model, below its profiles.
+fn render_details(frame: &mut Frame, area: Rect, details: &[Detail]) {
+    let label_width = details.iter().map(|d| d.label.width()).max().unwrap_or(0);
+    let lines: Vec<Line> = details
+        .iter()
+        .map(|detail| {
+            let value = match detail.tone {
+                Tone::Plain => Style::default(),
+                Tone::Good => Style::default().fg(Color::Green),
+                Tone::Bad => Style::default().fg(Color::Red),
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!("{:<label_width$}  ", detail.label),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(detail.value.clone(), value),
+            ])
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines).block(pane_block("Details", false)).wrap(Wrap { trim: false }),
         area,
     );
 }
@@ -1483,7 +1535,13 @@ fn render_selector(frame: &mut Frame, area: Rect, selector: &Selector) {
 
     let list_height = filtered.len().clamp(1, 12) as u16;
     let height = list_height + 4; // borders + filter + hint
-    let popup = center(area, Constraint::Length(40), Constraint::Length(height));
+    // Variants with a second column line it up after the longest name.
+    let name_width = filtered.iter().map(|v| v.width()).max().unwrap_or(0);
+    let detail_width = filtered.iter().filter_map(|v| selector.detail(v)).map(str::width).max();
+    let row_width = name_width + detail_width.map_or(0, |w| w + 3);
+    let wanted = (row_width + 6).max(selector.title.width() + 6);
+    let width = wanted.clamp(40, usize::from(area.width.saturating_sub(4)).max(40));
+    let popup = center(area, Constraint::Length(width as u16), Constraint::Length(height));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1503,7 +1561,16 @@ fn render_selector(frame: &mut Frame, area: Rect, selector: &Selector) {
     if filtered.is_empty() {
         frame.render_widget(Paragraph::new(Line::from("(no matches)".dim().italic())), list_area);
     } else {
-        let items: Vec<ListItem> = filtered.iter().map(|v| ListItem::new(*v)).collect();
+        let items: Vec<ListItem> = filtered
+            .iter()
+            .map(|v| match selector.detail(v) {
+                Some(detail) => ListItem::new(Line::from(vec![
+                    Span::raw(format!("{v:<name_width$}   ")),
+                    Span::styled(detail.to_string(), Style::default().fg(Color::DarkGray)),
+                ])),
+                None => ListItem::new(*v),
+            })
+            .collect();
         let list = List::new(items).highlight_style(
             Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD),
         );

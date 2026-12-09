@@ -37,8 +37,12 @@ pub use loom::LoomBackend;
 pub struct RuntimeId(pub String);
 
 /// Worker entry point for a backend-owned model transfer.
+///
+/// The `Option<&str>` is the [`TransferVariant`] chosen, if the backend
+/// offered any.
 pub type TransferWorker = fn(
     &Model,
+    Option<&str>,
     &std::sync::atomic::AtomicBool,
     &mut dyn FnMut(u64, u64),
 ) -> Result<crate::discovery::online::DownloadResult>;
@@ -49,7 +53,42 @@ pub struct ModelTransfer {
     pub runtime: RuntimeId,
     pub model: Box<Model>,
     pub targets: Vec<PathBuf>,
+    /// The [`TransferVariant`] this transfer fetches, when there was a choice.
+    pub variant: Option<String>,
     pub run: TransferWorker,
+}
+
+/// One of the forms a model can be fetched in — a Loom package's presets —
+/// for the user to pick from before the transfer starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferVariant {
+    pub name: String,
+    /// Size and capacities, for the picker's second column.
+    pub detail: String,
+    /// The one to start on: what the publisher recommends for this machine.
+    pub recommended: bool,
+}
+
+/// One line of a model's detail panel in the preview column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Detail {
+    pub label: String,
+    pub value: String,
+    pub tone: Tone,
+}
+
+/// How a [`Detail`] reads: a plain fact, or good or bad news.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    Good,
+    Bad,
+}
+
+impl Detail {
+    pub fn new(label: impl Into<String>, value: impl Into<String>, tone: Tone) -> Self {
+        Self { label: label.into(), value: value.into(), tone }
+    }
 }
 
 /// The filesystem context a backend needs to enumerate its models.
@@ -277,13 +316,26 @@ pub trait RuntimeBackend: Send + Sync {
     /// Stable identifier used for catalogs and persisted profiles.
     fn id(&self) -> RuntimeId;
 
-    /// A transfer managed by this backend, if the model is not installed.
-    fn model_transfer(&self, _model: &Model) -> Option<ModelTransfer> {
+    /// A transfer managed by this backend, if the model is not installed,
+    /// fetching `variant` (one of [`Self::transfer_variants`]) or, with none,
+    /// the backend's own choice.
+    fn model_transfer(&self, _model: &Model, _variant: Option<&str>) -> Option<ModelTransfer> {
         None
     }
 
     fn download_available(&self, model: &Model) -> bool {
-        self.model_transfer(model).is_some()
+        self.model_transfer(model, None).is_some()
+    }
+
+    /// The forms `model` can be fetched in, when there is more than one to
+    /// choose from. Empty means the transfer has no choice to make.
+    fn transfer_variants(&self, _model: &Model) -> Vec<TransferVariant> {
+        Vec::new()
+    }
+
+    /// What the publisher says about `model`, for the preview column.
+    fn model_details(&self, _model: &Model) -> Vec<Detail> {
+        Vec::new()
     }
 
     /// Identity and probe result, rendered in the Runtime column.

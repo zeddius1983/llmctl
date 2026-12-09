@@ -371,7 +371,7 @@ fn strings<'a>(value: &'a Value, out: &mut BTreeSet<&'a str>) {
 }
 
 /// Escape a key for a JSON pointer segment.
-fn pointer_escape(key: &str) -> String {
+pub(super) fn pointer_escape(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 

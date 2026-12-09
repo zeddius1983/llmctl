@@ -1519,9 +1519,23 @@ The spike ran SDK 0.3.0 (`~/.local/bin/loom-*`, distrobox wrappers into
   2026-12: every pinned URL a 404), the transfer moves that origin to the
   repository's head, but only if each blob it needs has the lock's sha256
   there; otherwise it fails naming the changed file.
-- *Preset:* `chat` when the card has one, else the first by name. serde_json
-  sorts keys, so the card's own order is lost, and per-device presets
-  (`chat-r9700`, `chat-16gb`) sort before or after it arbitrarily.
+- *Preset* (revised 2026-12-07, 9.3): a card with more than one preset opens a
+  picker on `d` (`RuntimeBackend::transfer_variants`), each preset with its
+  download size and context, the transfer then carrying the choice
+  (`ModelTransfer::variant`). The cursor starts on the preset the publisher's
+  `info.json` quick start names for this GPU, else `chat`, else the first by
+  name (serde_json sorts keys, so the card's own order is lost). A transfer
+  already under way is revealed or resumed as it stands, without asking.
+- *What the publisher says is shown* (9.3, `loom/info.rs`): hovering a package
+  splits the preview into its profiles and a Details panel — presets,
+  `card.features` (context, images, tools, thinking, MTP depth) and, for this
+  machine's GPU, the test gates passed or failed, the memory needed, and the
+  latest measured decode/prefill speeds. `info.json` names device records
+  after products (`strix-halo`, `radeon-r9700`) or a gfx target with a memory
+  size (`gfx1201-16gb`); the kernel's KFD topology names the GPU only by its
+  `gfx_target_version` (110501 → gfx1151) and memory banks, so a small table
+  maps one to the other (a 24 GB+ gfx1201 is an R9700), falling back to the
+  bare gfx name. A GPU with no record reads "not on gfx…; only …".
 - *Device is an option, not a template.* `device` is an enum of the four Loom
   drivers, edited in the selector; the app's probed-device list
   (`--list-devices`) applies only to a free-form `device` like llama.cpp's. The
@@ -1553,8 +1567,6 @@ The spike ran SDK 0.3.0 (`~/.local/bin/loom-*`, distrobox wrappers into
 **Consequences:** llmctl depends on `loom-fetch`'s CLI and JSON and on the
 card/lock layout to pick a preset's files; an SDK update can break either. A
 lock entry without a `sha256`, or an origin that is not a Hub repository, is
-left to `loom-fetch` and its slow path. Only the default preset can be fetched
-for now. Gate keys in `info.json` are device names (`strix-halo`,
-`radeon-r9700`, `gfx1201-16gb`) that still need a table to match the local GPU;
-`info.json` is cached but not yet shown. NPU support stays unverified until a
-Loom NPU model registers on this hardware.
+left to `loom-fetch` and its slow path. A new product-named device record in
+`info.json` needs a row in `loom/info.rs`'s table before its gates show. NPU
+support stays unverified until a Loom NPU model registers on this hardware.
