@@ -16,7 +16,7 @@ Living status of the build. Update this when phases complete or scope shifts
 | 6 | Source-aware model catalog | ✅ Done |
 | 7 | Online Hugging Face catalog | ✅ Done |
 | 8 | Runtime backends + FastFlowLM (AMD NPU) | ✅ Done |
-| 9 | Loom runtime (ADR-024) | 🔶 9.1–9.2 done; follow-ups open |
+| 9 | Loom runtime (ADR-024) | 🔶 9.1–9.3 done (v0.7.0); 9.4 open |
 
 **v0.1.0 released** — Phases 0–3 (the MVP), plus extra launch options
 (`--no-mmap`, `--cache-type-k`/`-v`, speculative decoding) and a README, were
@@ -113,6 +113,14 @@ finishes takes over half of the slowest remaining range, and a connection 8×
 slower than the best the transfer has reached is replaced on the spot
 (ADR-023). A 21 GB GGUF held ~13.5 MB/s through a proxy tunnel, with six slow
 connections replaced along the way. See [release notes](release-notes-v0.6.2.md).
+
+**v0.7.0 — Loom: AMD's model packages as a third runtime** — Loom packages
+run from profiles through a generated deployment document, with Monitor figures
+polled from `/logz` (ADR-024). `online ▸ loom-fun` lists the Hub ports; `d`
+picks a preset (the publisher's quick start for this GPU preselected), weights
+come through the parallel Hub downloader before `loom-fetch` installs the
+package, and a Details panel shows `info.json`'s features, test gates and
+measured speeds for the local GPU. See [release notes](release-notes-v0.7.0.md).
 
 Branching: each remaining phase is built on its own `feature/<task>` branch.
 When a batch is ready to ship, the feature branches merge into a release umbrella
@@ -380,6 +388,11 @@ newest first; selecting one shows it beside the list as a conversation —
 reasoning dimmed, the answer and tool calls, streaming live — and `L` opens it
 full screen. `Tab` jumps between panes.
 
+### v0.7.0 — Loom runtime
+
+Merged to `main` through PRs #53 (`feature/loom-runtime`) and #54
+(`feature/loom-presets`): Phase 9.1–9.3 below (ADR-024).
+
 ### v0.6.2 — work stealing and slow-connection replacement
 
 Merged to `main` through PR #51 (`bugfix/download-stragglers`).
@@ -547,7 +560,7 @@ level; only the errors above). `/metrics` needs `--metrics`. `/props` (model
 quantization, modalities, template tool/reasoning support, build,
 `is_sleeping`) belongs in a future Engine view.
 
-### Phase 9 — Loom runtime (ADR-024, branch `feature/loom-runtime`)
+### Phase 9 — Loom runtime (ADR-024; 9.1–9.3 released in v0.7.0)
 - [x] Phase 0 spike: fetch, serve, readiness, deployment overrides, `/logz`
       throughput, `/proc` identity, shutdown, GPU concurrency (findings in ADR-024)
 - [x] 9.1 Run installed packages: `LoomBackend`, version discovery, package

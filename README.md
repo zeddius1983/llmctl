@@ -5,7 +5,7 @@ watching local LLM inference servers — in the style of
 [Yazi](https://github.com/sxyazi/yazi), [Lazygit](https://github.com/jesseduffield/lazygit),
 and `systemctl`. **Never hand-type a complex inference-server command again.**
 
-> **Status:** v0.6.2, Linux. Runtimes: **llama.cpp + GGUF** (CPU/GPU),
+> **Status:** v0.7.0, Linux. Runtimes: **llama.cpp + GGUF** (CPU/GPU),
 > **FastFlowLM** (`flm`, AMD XDNA2 NPU) and **Loom** (`loom-serve`, AMD GPU
 > model packages).
 
