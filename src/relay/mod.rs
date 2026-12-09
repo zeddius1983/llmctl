@@ -686,15 +686,26 @@ fn relay_requests(
                 }
             };
             let bytes = &buf[..read];
+            let body = response.feed(bytes);
+            // Marked before the client can have it: once it holds the whole
+            // reply it may close at once, and that is not a hang-up.
+            let complete = response.complete();
+            if let (true, Some(hang_up)) = (complete, &hang_up) {
+                hang_up.replied.store(true, Ordering::Release);
+            }
             if let Err(error) = writer.write_all(bytes) {
                 // The client hung up; dropping the server connection tells
                 // the server to stop generating.
                 failure = Some(format!("the client disconnected: {error}"));
                 break;
             }
-            let body = response.feed(bytes);
             if let Some(recorder) = recorder.as_mut() {
                 recorder.feed(&response, body, transcript);
+            }
+            // The reply is over by its own framing; there is no need to wait
+            // for the server to close.
+            if complete {
+                break;
             }
         }
         let mut status = response.status;
@@ -728,11 +739,39 @@ struct ResponseHead {
     /// Whether the response says where it ends rather than closing.
     framed: bool,
     close: bool,
+    /// The declared `Content-Length`, and how much of the body has passed.
+    length: Option<u64>,
+    passed: u64,
+    /// Follows a chunked body to its last chunk and trailers.
+    ends: Dechunk,
 }
 
 impl ResponseHead {
     /// Consume `bytes`, returning the part of them that is body.
     fn feed<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        let body = self.split(bytes);
+        if self.chunked {
+            self.ends.feed(body, None);
+        } else {
+            self.passed += body.len() as u64;
+        }
+        body
+    }
+
+    /// Whether the whole response has been seen, by its own framing. A client
+    /// that has it all may close before the server does, and that is no
+    /// cancellation.
+    fn complete(&self) -> bool {
+        if !self.done {
+            return false;
+        }
+        if self.chunked {
+            return self.ends.state == ChunkState::Done;
+        }
+        self.length.is_some_and(|length| self.passed >= length)
+    }
+
+    fn split<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
         if self.done {
             return bytes;
         }
@@ -752,6 +791,9 @@ impl ResponseHead {
             self.event_stream = head
                 .header("content-type")
                 .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+            self.length = (!self.chunked)
+                .then(|| head.header("content-length").and_then(|v| v.trim().parse().ok()))
+                .flatten();
             self.framed = self.chunked || head.header("content-length").is_some();
             self.close = head.has_token("connection", "close");
         }
@@ -778,11 +820,17 @@ enum ChunkState {
     Size,
     Data,
     DataEnd,
+    /// After the last chunk: trailer lines up to an empty one.
+    Trailer,
     Done,
+    /// Not chunked as it claims; nothing more is decoded, and where the body
+    /// ends is unknown.
+    Lost,
 }
 
 impl Dechunk {
-    fn feed(&mut self, mut bytes: &[u8], out: &mut Vec<u8>) {
+    /// Decode `bytes` into `out`, or only follow the framing when it is `None`.
+    fn feed(&mut self, mut bytes: &[u8], mut out: Option<&mut Vec<u8>>) {
         while !bytes.is_empty() {
             match self.state {
                 ChunkState::Size => {
@@ -792,7 +840,7 @@ impl Dechunk {
                         // A size line is a few hex digits; anything this long
                         // is not one, and the rest is not worth decoding.
                         if self.line.len() >= LINE_LIMIT {
-                            self.state = ChunkState::Done;
+                            self.state = ChunkState::Lost;
                             return;
                         }
                         self.line.push(byte);
@@ -802,7 +850,8 @@ impl Dechunk {
                     self.line.clear();
                     let size = line.trim().split(';').next().unwrap_or_default().trim().to_string();
                     match usize::from_str_radix(&size, 16) {
-                        Ok(0) | Err(_) => self.state = ChunkState::Done,
+                        Ok(0) => self.state = ChunkState::Trailer,
+                        Err(_) => self.state = ChunkState::Lost,
                         Ok(size) => {
                             self.remaining = size;
                             self.state = ChunkState::Data;
@@ -811,7 +860,9 @@ impl Dechunk {
                 }
                 ChunkState::Data => {
                     let take = self.remaining.min(bytes.len());
-                    out.extend_from_slice(&bytes[..take]);
+                    if let Some(out) = out.as_deref_mut() {
+                        out.extend_from_slice(&bytes[..take]);
+                    }
                     bytes = &bytes[take..];
                     self.remaining -= take;
                     if self.remaining == 0 {
@@ -825,7 +876,24 @@ impl Dechunk {
                         self.state = ChunkState::Size;
                     }
                 }
-                ChunkState::Done => return,
+                ChunkState::Trailer => {
+                    let byte = bytes[0];
+                    bytes = &bytes[1..];
+                    if byte != b'\n' {
+                        if self.line.len() >= LINE_LIMIT {
+                            self.state = ChunkState::Lost;
+                            return;
+                        }
+                        self.line.push(byte);
+                        continue;
+                    }
+                    let blank = self.line.iter().all(|&b| b == b'\r');
+                    self.line.clear();
+                    if blank {
+                        self.state = ChunkState::Done;
+                    }
+                }
+                ChunkState::Done | ChunkState::Lost => return,
             }
         }
     }
@@ -862,7 +930,7 @@ impl Recorder {
         }
         let mut decoded = Vec::new();
         let payload = if head.chunked {
-            self.dechunk.feed(body, &mut decoded);
+            self.dechunk.feed(body, Some(&mut decoded));
             &decoded[..]
         } else {
             body
@@ -1129,9 +1197,11 @@ mod tests {
         for split in 1..wire.len() {
             let mut dechunk = Dechunk::default();
             let mut out = Vec::new();
-            dechunk.feed(&wire[..split], &mut out);
-            dechunk.feed(&wire[split..], &mut out);
+            dechunk.feed(&wire[..split], Some(&mut out));
+            assert_ne!(dechunk.state, ChunkState::Done, "split at {split}");
+            dechunk.feed(&wire[split..], Some(&mut out));
             assert_eq!(out, b"hello, world", "split at {split}");
+            assert_eq!(dechunk.state, ChunkState::Done, "split at {split}");
         }
     }
 
@@ -1248,6 +1318,94 @@ mod tests {
         assert_eq!((*status, error), (200, &None));
         assert_eq!((reply.reasoning.as_str(), reply.content.as_str()), ("think", "51"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression: a reply counted as finished only when the server closed, so
+    /// a client that closed as soon as it had the whole reply (OpenCode often
+    /// does) was recorded as a 499 "disconnected before the reply finished".
+    #[test]
+    fn a_client_closing_after_the_whole_reply_is_no_hang_up() {
+        let json = r#"{"choices":[{"message":{"content":"51"},"finish_reason":"stop"}]}"#;
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"51\"}}]}\n\ndata: [DONE]\n\n";
+        let replies = [
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                json.len()
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{sse}\r\n0\r\n\r\n",
+                sse.len()
+            ),
+        ];
+        for (n, reply) in replies.into_iter().enumerate() {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let upstream = server.local_addr().unwrap().port();
+            let wire = reply.clone();
+            std::thread::spawn(move || {
+                let (mut conn, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let head = read_head(&mut reader).unwrap().unwrap();
+                read_body(&mut reader, &head).unwrap();
+                conn.write_all(wire.as_bytes()).unwrap();
+                // The server lingers instead of closing.
+                let mut rest = Vec::new();
+                let _ = conn.read_to_end(&mut rest);
+            });
+
+            let dir =
+                std::env::temp_dir().join(format!("llmctl-relay-whole-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("t.jsonl");
+            let transcript = Transcript::new(path.clone());
+            let front = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = front.local_addr().unwrap().port();
+            let expected = reply.len();
+            let client = std::thread::spawn(move || {
+                let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                conn.write_all(
+                    b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+                )
+                .unwrap();
+                let mut received = vec![0u8; expected];
+                conn.read_exact(&mut received).unwrap();
+                // Closes at once, as soon as it has it all.
+                String::from_utf8(received).unwrap()
+            });
+            let (conn, _) = front.accept().unwrap();
+            serve(conn, upstream, &transcript, &AtomicU64::new(0)).unwrap();
+
+            assert_eq!(client.join().unwrap(), reply, "reply {n} reaches the client whole");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let last: Event = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            let Event::Reply { status, error, reply, .. } = last else { panic!("{last:?}") };
+            assert_eq!((status, error), (200, None), "reply {n}");
+            assert_eq!(reply.content, "51", "reply {n}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_response_is_complete_by_its_own_framing() {
+        let mut head = ResponseHead::default();
+        head.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab");
+        assert!(!head.complete());
+        head.feed(b"cd");
+        assert!(head.complete());
+
+        let mut head = ResponseHead::default();
+        head.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n");
+        assert!(!head.complete(), "the last chunk's blank line is still to come");
+        head.feed(b"\r\n");
+        assert!(head.complete());
+
+        // Malformed chunking, or no framing at all, ends only at close.
+        let mut head = ResponseHead::default();
+        head.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n");
+        assert!(!head.complete());
+        let mut head = ResponseHead::default();
+        head.feed(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nall of it");
+        assert!(!head.complete());
     }
 
     #[test]
