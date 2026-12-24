@@ -40,6 +40,10 @@ impl Default for CatalogJobs {
 }
 
 impl CatalogJobs {
+    pub fn is_refreshing(&self, runtime: &RuntimeId) -> bool {
+        self.active.contains(runtime)
+    }
+
     #[cfg(test)]
     pub fn is_idle(&self) -> bool {
         self.active.is_empty()

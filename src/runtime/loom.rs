@@ -231,6 +231,7 @@ pub static TEMPLATES: &[Template] = &[
 /// The Loom backend: a discovered `loom-serve`.
 pub struct LoomBackend {
     runtime: Runtime,
+    hub_authors: Vec<String>,
     /// Set by the first catalog read. That one happens at startup, before the
     /// first frame, and must not wait on the network; later reads run on a
     /// catalog worker and may refresh the online catalog.
@@ -261,6 +262,7 @@ impl LoomBackend {
         });
         transfer::set_fetch_binary(fetch);
         Self {
+            hub_authors: cfg.hub_authors.clone(),
             started: AtomicBool::new(false),
             entries: Mutex::default(),
             runtime: Runtime {
@@ -300,10 +302,10 @@ impl RuntimeBackend for LoomBackend {
         let root = ctx.models_dir.join(CATALOG_ROOT);
         let cache_path = cache_path(ctx);
         let startup = !self.started.swap(true, Ordering::Relaxed);
-        let mut cache = catalog::load(&cache_path);
+        let mut cache = catalog::load(&cache_path, &self.hub_authors);
         let stale = cache.as_ref().is_none_or(|c| c.is_stale(catalog::now_unix()));
         if !startup && (ctx.reload || stale) {
-            let fresh = catalog::refresh(cache.as_ref());
+            let fresh = catalog::refresh(cache.as_ref(), &self.hub_authors);
             catalog::save(&cache_path, &fresh);
             cache = Some(fresh);
         }
@@ -317,7 +319,8 @@ impl RuntimeBackend for LoomBackend {
     /// The online catalog is read off the UI thread; ask for that read at
     /// startup when the cached copy will not do.
     fn wants_background_refresh(&self, ctx: &CatalogCtx) -> bool {
-        catalog::load(&cache_path(ctx)).is_none_or(|c| c.is_stale(catalog::now_unix()))
+        catalog::load(&cache_path(ctx), &self.hub_authors)
+            .is_none_or(|c| c.is_stale(catalog::now_unix()))
     }
 
     fn model_transfer(&self, model: &Model, variant: Option<&str>) -> Option<super::ModelTransfer> {
@@ -1473,6 +1476,7 @@ mod tests {
     fn backend() -> LoomBackend {
         LoomBackend {
             runtime: runtime(),
+            hub_authors: Vec::new(),
             started: AtomicBool::new(true),
             entries: Mutex::default(),
         }
@@ -1517,6 +1521,22 @@ mod tests {
 
     fn gpu(gfx: &str, gb: u64) -> info::LocalGpu {
         info::LocalGpu { gfx: gfx.into(), memory_bytes: gb << 30 }
+    }
+
+    #[test]
+    fn identical_repo_names_from_different_publishers_install_separately() {
+        let root = Path::new("/models/loom");
+        let entries = [online_entry("first", "shared"), online_entry("second", "shared")];
+        let models = catalog_models(root, &entries);
+        assert_eq!(models.len(), 2);
+        for (model, owner) in models.iter().zip(["first", "second"]) {
+            assert_eq!(model.catalog_path, ["online", owner, "shared"]);
+            assert_eq!(model.catalog_dir, root.join(owner).join("shared"));
+            assert_eq!(
+                model.loom().unwrap().source.as_ref().unwrap().repo,
+                format!("{owner}/shared")
+            );
+        }
     }
 
     #[test]

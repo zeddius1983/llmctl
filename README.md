@@ -59,9 +59,9 @@ How it works: [ADR-022](docs/decisions.md).
   - [FastFlowLM](https://github.com/FastFlowLM/FastFlowLM) — `flm` and an AMD
     XDNA2 NPU. One model at a time: the NPU admits a single client.
   - [Loom](https://rocm.github.io/hrx-system/loom/) — `loom-serve` and
-    `loom-fetch` (`pip install 'hrx-loom[hf]'`). Browses and downloads the
-    [loom-fun](https://huggingface.co/loom-fun) ports, showing each one's test
-    results for your GPU and letting you pick its preset.
+    `loom-fetch` (`pip install 'hrx-loom[hf]'`). Browses and downloads
+    [Loom packages on Hugging Face](https://huggingface.co/models?other=loom),
+    with preset selection and GPU test results where available.
 - Rust (edition 2024) to build from source.
 
 ## Install
@@ -135,11 +135,19 @@ binary = "flm"
 [runtime.loom]
 binary = "loom-serve"
 fetch_binary = "loom-fetch"
+# Optional: browse these authors instead of the Hub-wide loom tag.
+# hub_authors = ["loom-fun", "zeddius1983"]
 
 [defaults]
 host = "127.0.0.1"
 port = 8000
 ```
+
+Loom groups online packages by publisher. By default it searches the Hugging
+Face `loom` tag and checks for a root `model.json` with a model ID and at least
+one preset. Set `hub_authors` in `[runtime.loom]` to browse only those accounts,
+including untagged packages. Omit it or use `[]` for tag discovery. The first
+refresh runs in the background. Press `F5` to refresh manually.
 
 | Path | Holds |
 |------|-------|

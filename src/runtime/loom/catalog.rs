@@ -1,11 +1,10 @@
 //! Loom's online catalog, cached on disk (ADR-024).
 //!
-//! The packages that can be fetched are the community ports of the `loom-fun`
-//! organization on the Hugging Face Hub, one repository per package. The
-//! organization listing gives each repository's commit; its card, lock and
+//! Discover packages by the Hub's Loom tag or by configured authors. The
+//! listing gives each repository's commit and files; its card, lock and
 //! `info.json` are read at that commit, and kept until the commit changes.
 //!
-//! Reading it all costs a few hundred small requests the first time, so it never
+//! Reading it all costs many small requests the first time, so it never
 //! happens on the UI thread or at startup: the catalog is served from
 //! `loom-catalog.json` in llmctl's cache directory, and refreshed from a
 //! catalog worker when it is missing, older than [`TTL`], or the user asks.
@@ -17,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::discovery::hf;
 use crate::domain::LoomSource;
@@ -26,10 +25,8 @@ use crate::domain::LoomSource;
 pub const CACHE_FILE: &str = "loom-catalog.json";
 /// How long a fetched catalog is served before a worker refreshes it.
 const TTL_SECS: u64 = 6 * 3600;
-/// The most repositories one listing of the organization returns.
+/// The most repositories one page of Hub results returns.
 const LISTING_LIMIT: usize = 1000;
-/// The Hub organization publishing community ports.
-pub const HUB_ORG: &str = "loom-fun";
 /// How many per-repository reads run at once.
 const PARALLEL: usize = 8;
 
@@ -54,6 +51,9 @@ pub struct Entry {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Cache {
+    /// Older caches only covered loom-fun. Reuse those entries but refresh immediately.
+    #[serde(default)]
+    authors: Option<Vec<String>>,
     pub fetched_unix: u64,
     pub entries: Vec<Entry>,
 }
@@ -64,8 +64,17 @@ impl Cache {
     }
 }
 
-pub fn load(path: &Path) -> Option<Cache> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+pub fn load(path: &Path, authors: &[String]) -> Option<Cache> {
+    let mut cache: Cache = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if cache.authors.as_deref() != Some(authors) {
+        cache.fetched_unix = 0;
+        if !authors.is_empty() {
+            cache
+                .entries
+                .retain(|entry| authors.iter().any(|a| a.eq_ignore_ascii_case(&entry.owner)));
+        }
+    }
+    Some(cache)
 }
 
 pub fn save(path: &Path, cache: &Cache) {
@@ -94,47 +103,81 @@ pub fn now_unix() -> u64 {
 /// Only a complete read is stamped fresh. A failure keeps the old timestamp,
 /// so the next catalog pass tries again rather than taking it as fresh for a
 /// whole TTL.
-pub fn refresh(previous: Option<&Cache>) -> Cache {
+pub fn refresh(previous: Option<&Cache>, authors: &[String]) -> Cache {
     let stamp = |complete: bool| match (complete, previous) {
         (true, _) => now_unix(),
         (false, Some(cache)) => cache.fetched_unix,
         (false, None) => 0,
     };
-    match hub_entries(previous) {
-        Ok((entries, complete)) => Cache { fetched_unix: stamp(complete), entries },
+    match hub_entries(previous, authors) {
+        Ok((entries, complete)) => {
+            Cache { authors: Some(authors.to_vec()), fetched_unix: stamp(complete), entries }
+        }
         Err(err) => {
-            warn!(%err, "could not read the loom-fun catalog");
+            warn!(%err, "could not read the Loom catalog");
             previous.cloned().unwrap_or_default()
         }
     }
 }
 
-/// One repository as the Hub's organization listing gives it.
+#[derive(Debug, Deserialize)]
+struct HubFile {
+    rfilename: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct Listing {
     id: String,
-    #[serde(default)]
     sha: Option<String>,
-    #[serde(default, rename = "lastModified")]
+    #[serde(rename = "lastModified")]
     last_modified: Option<String>,
+    siblings: Vec<HubFile>,
+}
+
+impl Listing {
+    fn has(&self, name: &str) -> bool {
+        self.siblings.iter().any(|file| file.rfilename == name)
+    }
+}
+
+/// Follow the Hub's cursor as the tag grows past one page.
+fn list_packages(filter: &str) -> Result<Vec<Listing>> {
+    let mut url = format!(
+        "https://huggingface.co/api/models?{filter}&limit={LISTING_LIMIT}\
+         &expand[]=sha&expand[]=lastModified&expand[]=siblings"
+    );
+    let mut listings = Vec::new();
+    loop {
+        let response = hf::request(&url).call().with_context(|| format!("listing {url}"))?;
+        let next = response.header("Link").and_then(|links| {
+            links.split(',').find_map(|link| {
+                let (url, rel) = link.trim().split_once(">;")?;
+                let url = url.strip_prefix('<')?;
+                (rel.trim() == r#"rel="next""#
+                    && url.starts_with("https://huggingface.co/api/models?"))
+                .then(|| url.to_owned())
+            })
+        });
+        let page: Vec<Listing> = response.into_json().context("parsing the Loom listing")?;
+        listings.extend(page.into_iter().filter(|listing| listing.has("model.json")));
+        let Some(next) = next else { break };
+        url = next;
+    }
+    Ok(listings)
 }
 
 /// The catalog's entries, and whether every repository could be read.
-fn hub_entries(previous: Option<&Cache>) -> Result<(Vec<Entry>, bool)> {
-    // The plain listing omits the commit; `expand` asks for it.
-    let url = format!(
-        "https://huggingface.co/api/models?author={HUB_ORG}&limit={LISTING_LIMIT}\
-         &expand[]=sha&expand[]=lastModified"
-    );
-    let listings: Vec<Listing> =
-        serde_json::from_value(hf::get_json(&url)?).context("parsing the loom-fun listing")?;
-    // The listing is not paged; a full page means repositories went unlisted.
-    if listings.len() >= LISTING_LIMIT {
-        warn!(
-            limit = LISTING_LIMIT,
-            "the loom-fun listing hit its limit; the catalog is truncated"
-        );
+fn hub_entries(previous: Option<&Cache>, authors: &[String]) -> Result<(Vec<Entry>, bool)> {
+    let mut listings = Vec::new();
+    if authors.is_empty() {
+        listings = list_packages("filter=loom")?;
+    } else {
+        for author in authors {
+            listings.extend(list_packages(&format!("author={}", hf::encode_url_path(author)))?);
+        }
     }
+    listings.sort_by(|a, b| a.id.cmp(&b.id));
+    listings.dedup_by(|a, b| a.id == b.id);
     let known: HashMap<(&str, &str), &Entry> = previous
         .map(|cache| {
             cache
@@ -148,16 +191,16 @@ fn hub_entries(previous: Option<&Cache>) -> Result<(Vec<Entry>, bool)> {
     let mut entries = Vec::new();
     let mut missing = Vec::new();
     for listing in listings {
-        let Some(sha) = listing.sha else { continue };
-        if let Some(entry) = known.get(&(listing.id.as_str(), sha.as_str())) {
+        let Some(sha) = listing.sha.as_deref() else { continue };
+        if let Some(entry) = known.get(&(listing.id.as_str(), sha)) {
             entries.push((*entry).clone());
         } else {
-            missing.push((listing.id, sha, listing.last_modified));
+            missing.push(listing);
         }
     }
-    let fetched = parallel(missing, |(repo, sha, modified)| {
-        let outcome = read_entry(&repo, &sha, modified.as_deref());
-        (repo, outcome)
+    let fetched = parallel(missing, |listing| {
+        let outcome = read_entry(&listing);
+        (listing.id, outcome)
     });
     Ok(assemble(entries, fetched, previous))
 }
@@ -172,31 +215,42 @@ enum Fetched {
     Failed,
 }
 
-fn read_entry(repo: &str, sha: &str, modified: Option<&str>) -> Fetched {
+fn read_entry(listing: &Listing) -> Fetched {
+    let repo = &listing.id;
+    let Some((owner, name)) = repo.split_once('/') else { return Fetched::NotAPackage };
+    let Some(sha) = &listing.sha else { return Fetched::Failed };
     let file = |name: &str| {
+        if !listing.has(name) {
+            return Ok(None);
+        }
         optional_json(&hf::resolve_url(repo, sha, name)).inspect_err(|err| {
-            warn!(%err, %repo, file = name, "could not read a loom-fun file");
+            warn!(%err, %repo, file = name, "could not read a Loom file");
         })
     };
-    let (Ok(card), Ok(lock), Ok(info)) =
-        (file("model.json"), file("model.json.lock"), file("info.json"))
-    else {
+    let card = match file("model.json") {
+        Ok(Some(card)) if is_package(&card) => card,
+        Ok(_) => return Fetched::NotAPackage,
+        Err(_) => return Fetched::Failed,
+    };
+    let (Ok(lock), Ok(info)) = (file("model.json.lock"), file("info.json")) else {
         return Fetched::Failed;
     };
-    let Some(card) = card else {
-        debug!(%repo, "skipping a loom-fun repository without a card");
-        return Fetched::NotAPackage;
-    };
     Fetched::Entry(Box::new(Entry {
-        owner: HUB_ORG.into(),
-        repo: repo.rsplit('/').next().unwrap_or(repo).to_string(),
-        source: LoomSource { repo: repo.to_string(), revision: sha.to_string() },
+        owner: owner.into(),
+        repo: name.into(),
+        source: LoomSource { repo: repo.clone(), revision: sha.clone() },
         description: None,
-        modified: modified.and_then(parse_iso_date),
+        modified: listing.last_modified.as_deref().and_then(parse_iso_date),
         lock,
         info,
         card,
     }))
+}
+
+/// The browser needs a model id and loom-fetch needs a preset.
+fn is_package(card: &Value) -> bool {
+    card.pointer("/model/id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+        && default_preset(card).is_some()
 }
 
 /// A Hub file: `None` when the Hub answers that it is not there (a 4xx other
@@ -406,6 +460,8 @@ pub fn hub_origins(card: &Value) -> HashMap<String, HubOrigin> {
 mod tests {
     use super::*;
 
+    const HUB_ORG: &str = "loom-fun";
+
     fn entry(repo: &str, revision: &str) -> Entry {
         Entry {
             owner: HUB_ORG.into(),
@@ -422,6 +478,7 @@ mod tests {
     #[test]
     fn a_repository_that_could_not_be_read_keeps_its_entry_and_is_read_again() {
         let previous = Cache {
+            authors: None,
             fetched_unix: 7,
             entries: vec![entry("a", "old"), entry("b", "old"), entry("c", "old")],
         };
@@ -528,14 +585,52 @@ mod tests {
     }
 
     #[test]
+    fn only_loom_cards_with_a_model_and_preset_are_listed() {
+        assert!(is_package(&card()));
+        assert!(!is_package(&serde_json::json!({"model": {"id": "other"}})));
+        assert!(!is_package(&serde_json::json!({"presets": {"chat": {}}})));
+        let weights: Listing = serde_json::from_value(serde_json::json!({
+            "id": "someone/weights", "sha": "abc", "siblings": [{"rfilename": "weights.gguf"}]
+        }))
+        .unwrap();
+        assert!(!weights.has("model.json"));
+    }
+
+    #[test]
+    fn changing_authors_invalidates_the_cache_and_hides_excluded_owners() {
+        let path = std::env::temp_dir().join(format!("loom-authors-{}.json", std::process::id()));
+        let mut other = entry("same", "abc");
+        other.owner = "other".into();
+        other.source.repo = "other/same".into();
+        let cache = Cache {
+            authors: Some(vec![]),
+            fetched_unix: 123,
+            entries: vec![entry("same", "abc"), other],
+        };
+        save(&path, &cache);
+        assert_eq!(load(&path, &[]).unwrap().fetched_unix, 123);
+        let restricted = load(&path, &["other".into()]).unwrap();
+        assert_eq!(restricted.fetched_unix, 0);
+        assert_eq!(restricted.entries.len(), 1);
+        assert_eq!(restricted.entries[0].source.repo, "other/same");
+        std::fs::write(&path, r#"{"fetched_unix":123,"entries":[]}"#).unwrap();
+        assert_eq!(load(&path, &[]).unwrap().fetched_unix, 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     #[ignore = "reads the live Hub"]
     fn reads_the_live_catalog() {
-        let cache = refresh(None);
-        let hub = cache.entries.len();
-        assert!(hub > 10, "{hub} loom-fun packages");
-        let qwen = cache.entries.iter().find(|e| e.repo == "unsloth-Qwen3-0.6B-loom").unwrap();
-        assert!(qwen.lock.is_some() && qwen.info.is_some());
-        let again = refresh(Some(&cache));
+        let tagged = list_packages("filter=loom").unwrap();
+        let authors = ["zeddius1983".to_string()];
+        let cache = refresh(None, &authors);
+        assert!(cache.entries.len() >= 2);
+        for entry in &cache.entries {
+            assert_eq!(entry.owner, "zeddius1983");
+            assert_eq!(entry.source.repo, format!("zeddius1983/{}", entry.repo));
+            assert!(tagged.iter().any(|listing| listing.id == entry.source.repo));
+        }
+        let again = refresh(Some(&cache), &authors);
         assert_eq!(again.entries.len(), cache.entries.len());
     }
 }
