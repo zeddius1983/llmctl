@@ -51,6 +51,8 @@ binary = "flm"
 [runtime.loom]
 binary = "loom-serve"
 fetch_binary = "loom-fetch"
+# By default browse the Hub's loom tag. To browse specific authors instead:
+# hub_authors = ["loom-fun", "zeddius1983"]
 
 [defaults]
 host = "127.0.0.1"
@@ -144,11 +146,17 @@ pub struct LoomConfig {
     /// `loom-fetch`, which installs packages. Looked for beside `loom-serve`
     /// when this does not resolve.
     pub fetch_binary: String,
+    /// An empty list discovers packages by tag across the Hub.
+    pub hub_authors: Vec<String>,
 }
 
 impl Default for LoomConfig {
     fn default() -> Self {
-        Self { binary: "loom-serve".to_string(), fetch_binary: "loom-fetch".to_string() }
+        Self {
+            binary: "loom-serve".to_string(),
+            fetch_binary: "loom-fetch".to_string(),
+            hub_authors: Vec::new(),
+        }
     }
 }
 

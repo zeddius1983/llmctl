@@ -751,7 +751,13 @@ impl App {
     }
 
     pub fn model_pane_title(&self) -> String {
-        self.catalog_title(&self.browser.catalog_prefix)
+        let mut title = self.catalog_title(&self.browser.catalog_prefix);
+        if let Some(backend) = self.browser.runtimes.selected()
+            && self.catalog_jobs.is_refreshing(&backend.id())
+        {
+            title.push_str(" · refreshing…");
+        }
+        title
     }
 
     pub fn catalog_parent_title(&self) -> String {
@@ -3791,11 +3797,16 @@ mod tests {
             assert_eq!(app.catalog_source()[0].runtime, format!("runtime-{i}"));
         }
         app.refresh_selected_catalog(true);
+        assert!(app.model_pane_title().contains("refreshing"));
+        app.browser.runtimes.state.select(Some(1));
+        assert!(!app.model_pane_title().contains("refreshing"));
+        app.browser.runtimes.state.select(Some(2));
         let deadline = Instant::now() + Duration::from_secs(2);
         while app.catalog_source()[0].name != "view-0-reload-true" && Instant::now() < deadline {
             app.poll_catalogs();
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(!app.model_pane_title().contains("refreshing"));
         assert_eq!(
             counts.iter().map(|count| count.load(Ordering::Relaxed)).collect::<Vec<_>>(),
             [1, 1, 2]

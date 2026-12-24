@@ -1541,17 +1541,18 @@ The spike ran SDK 0.3.0 (`~/.local/bin/loom-*`, distrobox wrappers into
   (`--list-devices`) applies only to a free-form `device` like llama.cpp's. The
   NPU's `pool_backing=fixed` is added by `build_command` when the profile leaves
   `pool-backing` at `default`, so no per-device templates are needed.
-- *Catalogs* (`loom/catalog.rs`): `online ▸ loom-fun` from the Hub listing
-  (`?author=loom-fun&expand[]=sha` — the plain listing omits the commit), with
-  each repository's card, lock and `info.json` read at its commit and reused
+- *Catalogs* (`loom/catalog.rs`): `online ▸ <owner>` from the Hub's `loom` tag
+  or the configured `runtime.loom.hub_authors` list. The listing includes files
+  and commits so repositories without a root `model.json` can be skipped.
+  A package needs a model id and at least one preset. The card, lock and
+  `info.json` are read at the listed commit and reused
   until it changes, cached in `~/.cache/llmctl/loom-catalog.json`. The SDK's own
   catalog (`loom-fetch --list --json`, six models pinned to the SDK, mostly
   embedding, speech and image) was offered as `online ▸ sdk` at first and
   dropped (2026-12-07): too few chat models to earn a second source.
   The startup read (before the first frame) serves only the cache; a catalog
   worker refreshes it right after startup when it is missing or older than six
-  hours (`RuntimeBackend::wants_background_refresh`), and on `F5`. A first read
-  takes ~23 s for 76 repositories. If the Hub cannot be read, the previous
+  hours, when the author list changes, and on `F5`. If the Hub cannot be read, the previous
   entries stay. An installed package is listed under `local` only, and takes its
   source from the catalog (else from its card's `document` origin).
 - *Deletion* removes `package/` and `serve/`, keeping `profiles/`. The weights
