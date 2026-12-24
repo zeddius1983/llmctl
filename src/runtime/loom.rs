@@ -262,7 +262,7 @@ impl LoomBackend {
         });
         transfer::set_fetch_binary(fetch);
         Self {
-            hub_authors: cfg.hub_authors.clone(),
+            hub_authors: catalog::normalize_authors(&cfg.hub_authors),
             started: AtomicBool::new(false),
             entries: Mutex::default(),
             runtime: Runtime {
@@ -305,9 +305,7 @@ impl RuntimeBackend for LoomBackend {
         let mut cache = catalog::load(&cache_path, &self.hub_authors);
         let stale = cache.as_ref().is_none_or(|c| c.is_stale(catalog::now_unix()));
         if !startup && (ctx.reload || stale) {
-            let fresh = catalog::refresh(cache.as_ref(), &self.hub_authors);
-            catalog::save(&cache_path, &fresh);
-            cache = Some(fresh);
+            cache = catalog::refresh(&cache_path, cache, &self.hub_authors);
         }
         let mut entries = cache.map(|c| c.entries).unwrap_or_default();
         entries.sort_by_key(|entry| entry.repo.to_lowercase());

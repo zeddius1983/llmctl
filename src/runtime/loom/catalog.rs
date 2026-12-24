@@ -9,7 +9,7 @@
 //! `loom-catalog.json` in llmctl's cache directory, and refreshed from a
 //! catalog worker when it is missing, older than [`TTL`], or the user asks.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -64,6 +64,11 @@ impl Cache {
     }
 }
 
+/// A blank author would turn the author query into an unrestricted Hub listing.
+pub fn normalize_authors(authors: &[String]) -> Vec<String> {
+    authors.iter().map(|a| a.trim()).filter(|a| !a.is_empty()).map(str::to_owned).collect()
+}
+
 pub fn load(path: &Path, authors: &[String]) -> Option<Cache> {
     let mut cache: Cache = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     if cache.authors.as_deref() != Some(authors) {
@@ -77,7 +82,7 @@ pub fn load(path: &Path, authors: &[String]) -> Option<Cache> {
     Some(cache)
 }
 
-pub fn save(path: &Path, cache: &Cache) {
+fn save(path: &Path, cache: &Cache) {
     let written = serde_json::to_vec(cache).map_err(anyhow::Error::from).and_then(|bytes| {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -103,21 +108,32 @@ pub fn now_unix() -> u64 {
 /// Only a complete read is stamped fresh. A failure keeps the old timestamp,
 /// so the next catalog pass tries again rather than taking it as fresh for a
 /// whole TTL.
-pub fn refresh(previous: Option<&Cache>, authors: &[String]) -> Cache {
-    let stamp = |complete: bool| match (complete, previous) {
-        (true, _) => now_unix(),
-        (false, Some(cache)) => cache.fetched_unix,
-        (false, None) => 0,
-    };
-    match hub_entries(previous, authors) {
-        Ok((entries, complete)) => {
-            Cache { authors: Some(authors.to_vec()), fetched_unix: stamp(complete), entries }
-        }
+pub fn refresh(path: &Path, previous: Option<Cache>, authors: &[String]) -> Option<Cache> {
+    let result = hub_entries(previous.as_ref(), authors);
+    update_cache(path, previous, authors, result)
+}
+
+fn update_cache(
+    path: &Path,
+    previous: Option<Cache>,
+    authors: &[String],
+    result: Result<(Vec<Entry>, bool)>,
+) -> Option<Cache> {
+    let (entries, complete) = match result {
+        Ok(result) => result,
         Err(err) => {
             warn!(%err, "could not read the Loom catalog");
-            previous.cloned().unwrap_or_default()
+            return previous;
         }
+    };
+    let fetched_unix =
+        if complete { now_unix() } else { previous.as_ref().map_or(0, |cache| cache.fetched_unix) };
+    let cache = Cache { authors: Some(authors.to_vec()), fetched_unix, entries };
+    // A partial refresh for a different scope must not replace the full disk snapshot.
+    if complete || previous.as_ref().is_none_or(|old| old.authors == cache.authors) {
+        save(path, &cache);
     }
+    Some(cache)
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,24 +147,33 @@ struct Listing {
     sha: Option<String>,
     #[serde(rename = "lastModified")]
     last_modified: Option<String>,
-    siblings: Vec<HubFile>,
+    siblings: Option<Vec<HubFile>>,
 }
 
 impl Listing {
     fn has(&self, name: &str) -> bool {
-        self.siblings.iter().any(|file| file.rfilename == name)
+        self.siblings.as_deref().unwrap_or_default().iter().any(|file| file.rfilename == name)
     }
 }
 
 /// Follow the Hub's cursor as the tag grows past one page.
 fn list_packages(filter: &str) -> Result<Vec<Listing>> {
-    let mut url = format!(
+    let url = format!(
         "https://huggingface.co/api/models?{filter}&limit={LISTING_LIMIT}\
          &expand[]=sha&expand[]=lastModified&expand[]=siblings"
     );
+    listing_pages(url, |url| hf::request(url).call().with_context(|| format!("listing {url}")))
+}
+
+fn listing_pages(
+    mut url: String,
+    get: impl Fn(&str) -> Result<ureq::Response>,
+) -> Result<Vec<Listing>> {
     let mut listings = Vec::new();
+    let mut visited = HashSet::new();
     loop {
-        let response = hf::request(&url).call().with_context(|| format!("listing {url}"))?;
+        anyhow::ensure!(visited.insert(url.clone()), "repeated Hub listing cursor");
+        let response = get(&url)?;
         let next = response.header("Link").and_then(|links| {
             links.split(',').find_map(|link| {
                 let (url, rel) = link.trim().split_once(">;")?;
@@ -215,9 +240,20 @@ enum Fetched {
     Failed,
 }
 
+/// Both components become directory names under the local package root.
+fn package_parts(repo: &str) -> Option<(&str, &str)> {
+    let (owner, name) = repo.split_once('/')?;
+    for part in [owner, name] {
+        if matches!(part, "" | "." | "..") || part.contains(['/', '\\', ':', '\0']) {
+            return None;
+        }
+    }
+    Some((owner, name))
+}
+
 fn read_entry(listing: &Listing) -> Fetched {
     let repo = &listing.id;
-    let Some((owner, name)) = repo.split_once('/') else { return Fetched::NotAPackage };
+    let Some((owner, name)) = package_parts(repo) else { return Fetched::NotAPackage };
     let Some(sha) = &listing.sha else { return Fetched::Failed };
     let file = |name: &str| {
         if !listing.has(name) {
@@ -257,9 +293,22 @@ fn is_package(card: &Value) -> bool {
 /// than rate limiting), an error when it could not be read.
 fn optional_json(url: &str) -> Result<Option<Value>> {
     match hf::request(url).call() {
-        Ok(response) => response.into_json().map(Some).with_context(|| format!("parsing {url}")),
+        Ok(response) => parse_file(response.into_reader(), url),
         Err(ureq::Error::Status(code, _)) if (400..500).contains(&code) && code != 429 => Ok(None),
         Err(err) => Err(err).with_context(|| format!("GET {url}")),
+    }
+}
+
+/// Malformed metadata at a pinned commit will not improve on retry. Read
+/// errors still leave the catalog stale, even if they interrupted a JSON token.
+fn parse_file(reader: impl std::io::Read, url: &str) -> Result<Option<Value>> {
+    match serde_json::from_reader(reader) {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.is_io() => Err(err).with_context(|| format!("reading {url}")),
+        Err(err) => {
+            warn!(%err, %url, "ignoring invalid Loom JSON");
+            Ok(None)
+        }
     }
 }
 
@@ -585,6 +634,63 @@ mod tests {
     }
 
     #[test]
+    fn missing_and_null_file_lists_do_not_hide_other_packages() {
+        let page = r#"[
+            {"id":"a/no-files"},
+            {"id":"b/null-files","siblings":null},
+            {"id":"c/package","siblings":[{"rfilename":"model.json"}]}
+        ]"#;
+        let packages =
+            listing_pages("first".into(), |_| Ok(ureq::Response::new(200, "OK", page)?)).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].id, "c/package");
+    }
+
+    #[test]
+    fn a_repeated_cursor_aborts_the_listing() {
+        let first = "https://huggingface.co/api/models?filter=loom";
+        let second = "https://huggingface.co/api/models?cursor=abc";
+        let result = listing_pages(first.into(), |url| {
+            let next = if url == first { second } else { first };
+            Ok(format!("HTTP/1.1 200 OK\r\nLink: <{next}>; rel=\"next\"\r\n\r\n[]").parse()?)
+        });
+        assert!(result.unwrap_err().to_string().contains("repeated Hub listing cursor"));
+    }
+
+    #[test]
+    fn blank_authors_never_reach_the_hub_query() {
+        let authors = ["".into(), "  a  ".into(), "  ".into(), "b".into()];
+        assert_eq!(normalize_authors(&authors), ["a", "b"]);
+        assert!(normalize_authors(&["  ".into()]).is_empty());
+    }
+
+    #[test]
+    fn package_ids_must_have_two_safe_directory_names() {
+        assert_eq!(package_parts("a/model-1.0"), Some(("a", "model-1.0")));
+        for id in
+            ["a", "/b", "a/", "a//b", "a/b/c", "./b", "a/.", "../b", "a/..", r"a/..\b", "a/C:"]
+        {
+            assert!(package_parts(id).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn malformed_files_are_skipped_but_read_failures_are_retried() {
+        for bytes in [b"invalid".as_slice(), b"{", b""] {
+            assert!(parse_file(bytes, "model.json").unwrap().is_none());
+        }
+        assert_eq!(parse_file(b"{}".as_slice(), "info.json").unwrap(), Some(serde_json::json!({})));
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        let broken = std::io::Read::chain(b"{".as_slice(), Broken);
+        assert!(parse_file(broken, "model.json").is_err());
+    }
+
+    #[test]
     fn only_loom_cards_with_a_model_and_preset_are_listed() {
         assert!(is_package(&card()));
         assert!(!is_package(&serde_json::json!({"model": {"id": "other"}})));
@@ -609,10 +715,20 @@ mod tests {
         };
         save(&path, &cache);
         assert_eq!(load(&path, &[]).unwrap().fetched_unix, 123);
-        let restricted = load(&path, &["other".into()]).unwrap();
+        let authors = ["other".to_string()];
+        let restricted = load(&path, &authors).unwrap();
         assert_eq!(restricted.fetched_unix, 0);
         assert_eq!(restricted.entries.len(), 1);
         assert_eq!(restricted.entries[0].source.repo, "other/same");
+
+        let offline =
+            update_cache(&path, Some(restricted), &authors, Err(anyhow::anyhow!("offline")))
+                .unwrap();
+        assert_eq!(offline.entries.len(), 1);
+        assert_eq!(load(&path, &[]).unwrap().entries.len(), 2);
+        update_cache(&path, Some(offline), &authors, Ok((vec![], false)));
+        assert_eq!(load(&path, &[]).unwrap().fetched_unix, 123);
+        assert_eq!(load(&path, &[]).unwrap().entries.len(), 2);
         std::fs::write(&path, r#"{"fetched_unix":123,"entries":[]}"#).unwrap();
         assert_eq!(load(&path, &[]).unwrap().fetched_unix, 0);
         std::fs::remove_file(path).unwrap();
@@ -623,14 +739,17 @@ mod tests {
     fn reads_the_live_catalog() {
         let tagged = list_packages("filter=loom").unwrap();
         let authors = ["zeddius1983".to_string()];
-        let cache = refresh(None, &authors);
+        let path = std::env::temp_dir().join(format!("loom-live-{}.json", std::process::id()));
+        let cache = refresh(&path, None, &authors).unwrap();
         assert!(cache.entries.len() >= 2);
         for entry in &cache.entries {
             assert_eq!(entry.owner, "zeddius1983");
             assert_eq!(entry.source.repo, format!("zeddius1983/{}", entry.repo));
             assert!(tagged.iter().any(|listing| listing.id == entry.source.repo));
         }
-        let again = refresh(Some(&cache), &authors);
-        assert_eq!(again.entries.len(), cache.entries.len());
+        let count = cache.entries.len();
+        let again = refresh(&path, Some(cache), &authors).unwrap();
+        assert_eq!(again.entries.len(), count);
+        std::fs::remove_file(path).unwrap();
     }
 }
